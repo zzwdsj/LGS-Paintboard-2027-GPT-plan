@@ -179,6 +179,33 @@ type Rules struct {
 	ServerUs        uint64
 }
 
+// Strict reports whether the server runs the official 2027 rules: a 10 s base
+// cooldown, 1 s per pixel of brush travel and a 10 minute public delay. The
+// test server uses much faster values, so the two regimes need different
+// strategy pacing.
+func (r *Rules) Strict() bool {
+	return r.C0Us >= 5_000_000 || r.PublicDelayMs >= 300_000
+}
+
+// PixelsPerToken rescales a test-regime token capacity for this server. One
+// paint at adjacent distance takes 1.1 s on the test server and 11 s with the
+// official rules, so the same number of tokens covers about a tenth of the
+// pixels during the event.
+func (r *Rules) PixelsPerToken(base int) int {
+	if base <= 0 {
+		return base
+	}
+	den := r.C0Us + r.KUs
+	if den == 0 {
+		return base
+	}
+	v := float64(base) * 1_100_000 / float64(den)
+	if v < 4 {
+		return 4
+	}
+	return int(v + 0.5)
+}
+
 // ParseRules decodes a RULES payload.
 func ParseRules(p []byte) (*Rules, error) {
 	if len(p) < 96 || p[0] != MsgRules {

@@ -96,6 +96,37 @@ func TestForegroundBounds(t *testing.T) {
 	}
 }
 
+func TestBestPlacementStaysNearWithMaxDist(t *testing.T) {
+	const w, h = 60, 60
+	b := NewBoard(w, h)
+	p := BestPlacement(b, PlacementOptions{
+		BoardW: w, BoardH: h, ImgW: 10, ImgH: 10,
+		Step: 10, Margin: 0, CurrentX: 10, CurrentY: 10,
+		AvoidCurrent: true, MaxDist: 20, PrefNear: true,
+	})
+	dist := absInt(p.X-10) + absInt(p.Y-10)
+	if dist == 0 || dist > 20 {
+		t.Fatalf("placement (%d,%d) is %d px away, want 1..20", p.X, p.Y, dist)
+	}
+}
+
+func TestRulesRegimeAndCapacity(t *testing.T) {
+	test := &Rules{W: 1000, H: 600, C0Us: 1_000_000, KUs: 100_000, PublicDelayMs: 60_000}
+	if test.Strict() {
+		t.Fatal("test server classified as strict")
+	}
+	if got := test.PixelsPerToken(85); got != 85 {
+		t.Fatalf("test capacity = %d, want 85", got)
+	}
+	official := &Rules{W: 1000, H: 600, C0Us: 10_000_000, KUs: 1_000_000, PublicDelayMs: 600_000}
+	if !official.Strict() {
+		t.Fatal("official server not classified as strict")
+	}
+	if got := official.PixelsPerToken(85); got != 9 {
+		t.Fatalf("official capacity = %d, want 9", got)
+	}
+}
+
 func TestPickScaleMatchesTokenCount(t *testing.T) {
 	const base = 9002 // foreground pixels of the logo at scale 1
 	cases := []struct {

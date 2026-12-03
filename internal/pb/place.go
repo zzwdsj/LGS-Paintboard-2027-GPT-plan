@@ -13,12 +13,15 @@ type PlacementOptions struct {
 	Margin             int // minimum distance from the board edge
 	CurrentX, CurrentY int
 	AvoidCurrent       bool // do not return a rectangle overlapping the current one
+	MaxDist            int  // >0: maximum Manhattan move from the current position
+	PrefNear           bool // break ties in favour of a nearer position
 }
 
 // BestPlacement picks the quietest spot for the target. The score combines
 // canvas heat (the directly fetched board) with live overwrite evidence from
 // token sonar surveys. Ties are broken in favour of a position farther from the
-// current one so that a contested region actually moves.
+// current one so that a contested region actually moves; with PrefNear, or with
+// MaxDist to bound the walk, the search stays close instead.
 func BestPlacement(b *Board, opt PlacementOptions) Placement {
 	if opt.Step < 1 {
 		opt.Step = 1
@@ -43,10 +46,21 @@ func BestPlacement(b *Board, opt PlacementOptions) Placement {
 				if avoidOverlap && rectOverlap(x, y, opt.ImgW, opt.ImgH, opt.CurrentX, opt.CurrentY) {
 					continue
 				}
+				dist := absInt(x-opt.CurrentX) + absInt(y-opt.CurrentY)
+				if opt.MaxDist > 0 && dist > opt.MaxDist {
+					continue
+				}
 				heat, bad, _ := b.RegionScore(x, y, opt.ImgW, opt.ImgH)
 				score := heat + 8*bad
-				dist := absInt(x-opt.CurrentX) + absInt(y-opt.CurrentY)
-				if score < bestScore || (score == bestScore && dist > bestDist) {
+				better := score < bestScore
+				if score == bestScore {
+					if opt.PrefNear {
+						better = dist < bestDist
+					} else {
+						better = dist > bestDist
+					}
+				}
+				if better {
 					best, bestScore, bestDist = Placement{X: x, Y: y}, score, dist
 					found = true
 				}

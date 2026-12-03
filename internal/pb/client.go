@@ -98,6 +98,7 @@ type Bot struct {
 	tgt        *Target
 	nextMove   time.Time
 	initialPos bool // the first canvas snapshot still has to pick a position
+	strict     bool // server uses the slow official regime (10s + 1s/px)
 
 	// Relocation pacing: a move needs sustained evidence and the next checks
 	// back off exponentially while the picture keeps being overwritten.
@@ -128,6 +129,9 @@ const (
 	// winningRatio skips relocation while the foreground is already this
 	// complete: abandoning visible progress is worse than a contested area.
 	winningRatio = 0.6
+	// strictMoveRadius bounds a relocation on the official server, where brush
+	// travel costs k=1 s per pixel and the public view is 10 minutes stale.
+	strictMoveRadius = 140
 
 	// Token-count sizing is deliberately slow. A resize resets all progress,
 	// so the token count must be stable for tokenSettle, resizes are at least
@@ -438,6 +442,7 @@ func (b *Bot) handle(ev event) {
 		}
 		b.mu.Lock()
 		b.rules = ev.rules
+		b.strict = ev.rules.Strict()
 		if b.eng == nil {
 			b.eng = NewEngine(b.cfg.Target, b.board, b.toks, b.rules)
 		} else {
@@ -446,9 +451,9 @@ func (b *Bot) handle(ev event) {
 		}
 		b.mu.Unlock()
 		b.maybeRelocate(true)
-		b.log.Printf("rules: %dx%d, cooldown %.3fs + %.3fs/px, sonar r=%d, tps=%d, delay=%dms",
+		b.log.Printf("rules: %dx%d, cooldown %.3fs + %.3fs/px, sonar r=%d, tps=%d, delay=%dms, strict=%v",
 			ev.rules.W, ev.rules.H, float64(ev.rules.C0Us)/1e6,
-			float64(ev.rules.KUs)/1e6, ev.rules.R, ev.rules.TPS, ev.rules.PublicDelayMs)
+			float64(ev.rules.KUs)/1e6, ev.rules.R, ev.rules.TPS, ev.rules.PublicDelayMs, ev.rules.Strict())
 	case MsgSnapshot:
 		b.board.ApplySnapshot(ev.snap)
 		b.maybeRelocate(true)
@@ -594,6 +599,26 @@ func (b *Bot) maybeRelocate(initial bool) {
 	if b.cfg.Rebuild == nil || b.cfg.MoveEvery <= 0 || b.tgt == nil || b.eng == nil {
 		return
 	}
+	interval := b.cfg.MoveEvery
+	badRatio := b.cfg.MoveBadRatio
+	streakNeed := moveBadStreak
+	maxDist := 0
+	prefNear := false
+	useCrowded := true
+	if b.strict {
+		// Official rules: the public view is 10 minutes stale and every pixel
+		// of brush travel costs a second, so moves are rarer, need more
+		// evidence, trust sonar over the heat map and stay close by.
+		interval *= 3
+		badRatio += 0.1
+		if badRatio > 0.75 {
+			badRatio = 0.75
+		}
+		streakNeed = 3
+		maxDist = strictMoveRadius
+		prefNear = true
+		useCrowded = false
+	}
 	if initial {
 		if !b.initialPos || b.board.Version == 0 {
 			return
@@ -606,7 +631,7 @@ func (b *Bot) maybeRelocate(initial bool) {
 		if now.Before(b.nextMove) {
 			return
 		}
-		b.nextMove = now.Add(b.cfg.MoveEvery)
+		b.nextMove = now.Add(interval)
 		b.board.DecayHeat()
 		if b.eng.Phase() != 0 {
 			b.badStreak, b.moveStreak = 0, 0
@@ -618,7 +643,7 @@ func (b *Bot) maybeRelocate(initial bool) {
 		return
 	}
 	iw, ih := x1-x0, y1-y0
-	p := BestPlacement(b.board, PlacementOptions{
+	opt := PlacementOptions{
 		BoardW:       b.board.W,
 		BoardH:       b.board.H,
 		ImgW:         iw,
@@ -628,7 +653,12 @@ func (b *Bot) maybeRelocate(initial bool) {
 		CurrentX:     x0,
 		CurrentY:     y0,
 		AvoidCurrent: !initial,
-	})
+	}
+	if !initial {
+		opt.MaxDist = maxDist
+		opt.PrefNear = prefNear
+	}
+	p := BestPlacement(b.board, opt)
 	if !initial {
 		// Combine both signals: the direct canvas heat map and the live
 		// token sonar survey. Either sustained overwrites of our pixels or a
@@ -639,13 +669,13 @@ func (b *Bot) maybeRelocate(initial bool) {
 		if bad+good > 0 {
 			overwrite = float64(bad) / float64(bad+good)
 		}
-		if bad+good >= moveMinSamples && overwrite > b.cfg.MoveBadRatio {
+		if bad+good >= moveMinSamples && overwrite > badRatio {
 			b.badStreak++
 		} else {
 			b.badStreak = 0
 		}
-		contested := b.badStreak >= moveBadStreak
-		crowded := curHeat > 8000 && newHeat*2+1000 < curHeat
+		contested := b.badStreak >= streakNeed
+		crowded := useCrowded && curHeat > 8000 && newHeat*2+1000 < curHeat
 		done, total := b.foregroundProgressLocked()
 		progress := 0.0
 		if total > 0 {
@@ -690,7 +720,7 @@ func (b *Bot) maybeRelocate(initial bool) {
 	b.board.ResetLive()
 	b.initialPos = false
 	b.badStreak = 0
-	cooldown := b.cfg.MoveEvery
+	cooldown := interval
 	for i := 0; i < b.moveStreak && i < 3; i++ {
 		cooldown *= 2
 	}
@@ -750,7 +780,24 @@ func (b *Bot) maybeResize() {
 	if n == 0 || b.tgt.SrcW <= 0 || b.tgt.SrcH <= 0 {
 		return
 	}
-	if time.Since(b.lastToken) < tokenSettle {
+	// Capacity depends on the server regime: one token holds many more pixels
+	// when a brush step costs a tenth of a second than on the official server.
+	pxPerToken := b.cfg.PxPerToken
+	if b.rules != nil {
+		pxPerToken = b.rules.PixelsPerToken(pxPerToken)
+	}
+	if pxPerToken <= 0 {
+		return
+	}
+	settle := tokenSettle
+	minRatio := float64(resizeMinRatio)
+	if b.strict {
+		// Official rules: a rebuild throws away a tenth of the achievable
+		// progress per hour, so wait longer and demand a bigger change.
+		settle *= 2
+		minRatio = 2.0
+	}
+	if time.Since(b.lastToken) < settle {
 		return
 	}
 	if b.resizes >= maxResizes {
@@ -768,7 +815,7 @@ func (b *Bot) maybeResize() {
 		return
 	}
 	base := float64(fgCur) / float64(cur*cur) // foreground pixels at scale 1
-	capacity := float64(n) * float64(b.cfg.PxPerToken)
+	capacity := float64(n) * float64(pxPerToken)
 	maxScale := b.cfg.MaxScale
 	if maxScale < cur {
 		maxScale = cur
@@ -788,7 +835,7 @@ func (b *Bot) maybeResize() {
 		return
 	}
 	ratio := float64(best*best) / float64(cur*cur)
-	if ratio < resizeMinRatio && ratio > 1/resizeMinRatio {
+	if ratio < minRatio && ratio > 1/minRatio {
 		return // change too small to be worth a rebuild
 	}
 	done, total := b.foregroundProgressLocked()
@@ -817,7 +864,7 @@ func (b *Bot) maybeResize() {
 		b.log.Printf("resize: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
 		return
 	}
-	b.log.Printf("resize: scale %d -> %d (%d tokens, fg %d -> %d px)", cur, best, n, fgCur, tgt.ForegroundCount())
+	b.log.Printf("resize: scale %d -> %d (%d tokens, %d px/token, fg %d -> %d px)", cur, best, n, pxPerToken, fgCur, tgt.ForegroundCount())
 	b.tgt = tgt
 	b.eng.SetTarget(tgt)
 	b.board.ResetLive()
@@ -825,7 +872,11 @@ func (b *Bot) maybeResize() {
 	b.lastResize = time.Now()
 	b.resizes++
 	b.badStreak, b.moveStreak = 0, 0
-	b.nextMove = time.Now().Add(b.cfg.MoveEvery)
+	moveEvery := b.cfg.MoveEvery
+	if b.strict {
+		moveEvery *= 3
+	}
+	b.nextMove = time.Now().Add(moveEvery)
 }
 
 func (b *Bot) pump(conn *websocket.Conn) {
