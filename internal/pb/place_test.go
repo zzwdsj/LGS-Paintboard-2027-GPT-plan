@@ -95,3 +95,23 @@ func TestForegroundBounds(t *testing.T) {
 		t.Fatalf("bounds = %d,%d,%d,%d ok=%v", x0, y0, x1, y1, ok)
 	}
 }
+
+func TestPickScaleMatchesTokenCount(t *testing.T) {
+	const base = 9002 // foreground pixels of the logo at scale 1
+	cases := []struct {
+		tokens int
+		want   int
+	}{
+		{50, 1},  // far too few tokens for a bigger logo
+		{106, 1}, // exactly the current setup
+		{300, 2}, // twice the pixels hold twice the tokens
+		{1200, 3},
+		{2500, 4}, // capped by maxScale
+	}
+	for _, c := range cases {
+		got := pickScale(base, float64(c.tokens*85), 4)
+		if got != c.want {
+			t.Errorf("%d tokens: scale = %d, want %d", c.tokens, got, c.want)
+		}
+	}
+}

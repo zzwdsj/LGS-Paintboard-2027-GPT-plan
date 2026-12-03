@@ -291,10 +291,26 @@ type Target struct {
 	Colors   []uint32 // desired colour, parallel to Idx
 	Pos      []int32  // pixel index -> position in Idx, or -1
 	PhaseEnd int      // end of the foreground layer; 0 means single phase
+
+	// SrcW/SrcH are the unscaled source dimensions (image pixels or the solid
+	// rectangle size) and OffX/OffY the top-left offset used to build this
+	// target. They let the bot rebuild the picture at another scale without
+	// guessing where it sits on the board.
+	SrcW, SrcH int
+	OffX, OffY int
 }
 
 // Len returns the number of target pixels.
 func (t *Target) Len() int { return len(t.Idx) }
+
+// ForegroundCount returns the number of pixels in the foreground layer.
+func (t *Target) ForegroundCount() int {
+	end := t.PhaseEnd
+	if end <= 0 || end > len(t.Idx) {
+		end = len(t.Idx)
+	}
+	return end
+}
 
 // Palette returns the distinct colours used by the target, capped at max.
 func (t *Target) Palette(max int) []uint32 {

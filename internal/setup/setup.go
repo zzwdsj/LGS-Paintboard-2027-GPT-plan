@@ -189,12 +189,14 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, y
 		if err != nil {
 			return nil, err
 		}
-		return withBackground(func(px, py int) (uint32, bool) {
+		t := withBackground(func(px, py int) (uint32, bool) {
 			if px >= x && px < x+rw && py >= y && py < y+rh {
 				return col, true
 			}
 			return 0, false
-		}), nil
+		})
+		t.SrcW, t.SrcH, t.OffX, t.OffY = rw, rh, x, y
+		return t, nil
 	}
 	if path == "" {
 		return nil, errors.New("provide -target <image> or -rect x,y,w,h")
@@ -245,10 +247,12 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, y
 			}
 		}
 	}
-	return withBackground(func(px, py int) (uint32, bool) {
+	t := withBackground(func(px, py int) (uint32, bool) {
 		i := py*w + px
 		return grid[i], mask[i]
-	}), nil
+	})
+	t.SrcW, t.SrcH, t.OffX, t.OffY = b.Dx(), b.Dy(), xOff, yOff
+	return t, nil
 }
 
 // ParseColor converts "#rrggbb" to a protocol colour.

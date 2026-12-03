@@ -40,9 +40,11 @@ func run() error {
 		scale    = flag.Int("scale", setup.EnvInt("PB_SCALE", 1), "integer upscale factor for -target")
 		offX     = flag.Int("x", setup.EnvInt("PB_X", -1), "target x offset (-1 = centre, auto when both x/y are -1)")
 		offY     = flag.Int("y", setup.EnvInt("PB_Y", -1), "target y offset (-1 = centre, auto when both x/y are -1)")
-		move     = flag.Duration("move", setup.EnvDuration("PB_MOVE", 45*time.Second), "auto relocation check interval (0 = stay put)")
-		moveBad  = flag.Float64("move-bad", setup.EnvFloat("PB_MOVE_BAD", 0.35), "overwrite ratio that triggers auto relocation")
+		move     = flag.Duration("move", setup.EnvDuration("PB_MOVE", 180*time.Second), "auto relocation check interval (0 = stay put)")
+		moveBad  = flag.Float64("move-bad", setup.EnvFloat("PB_MOVE_BAD", 0.5), "overwrite ratio that triggers auto relocation")
 		moveStep = flag.Int("move-step", setup.EnvInt("PB_MOVE_STEP", 20), "auto placement search grid step in pixels")
+		pxToken  = flag.Int("px-per-token", setup.EnvInt("PB_PX_PER_TOKEN", 85), "foreground pixels one token should hold (0 = fixed scale)")
+		maxScale = flag.Int("max-scale", setup.EnvInt("PB_MAX_SCALE", 4), "upper bound for the automatic scale")
 		public   = flag.Bool("public", setup.EnvBool("PB_PUBLIC", true), "subscribe to the public board stream")
 		dur      = flag.Duration("duration", setup.EnvDuration("PB_DURATION", 0), "bot run time (0 = forever)")
 		debug    = flag.Bool("debug", setup.EnvBool("PB_DEBUG", false), "log every paint, result, brush and sonar")
@@ -63,8 +65,10 @@ func run() error {
 
 	// With no explicit offset the picture picks its own position: the initial
 	// placement and later relocations are driven by the canvas heat map plus
-	// live token sonar observations.
+	// live token sonar observations. Image targets can also be re-sized to fit
+	// the number of tokens currently available.
 	autoPlace := strings.TrimSpace(*target) != "" && *offX < 0 && *offY < 0 && *move > 0
+	sizing := strings.TrimSpace(*target) != "" && *rectRaw == "" && *pxToken > 0
 	startX, startY := *offX, *offY
 	if autoPlace {
 		startX, startY = 0, 0
@@ -107,13 +111,20 @@ func run() error {
 		OnPaint: store.OnPaint,
 		OnStats: store.SetStats,
 	}
-	if autoPlace {
-		cfg.Rebuild = func(x, y int) (*pb.Target, error) {
-			return setup.BuildTarget(w, h, *target, *rectRaw, *colorRaw, *bgRaw, *scale, x, y)
+	if autoPlace || sizing {
+		cfg.Rebuild = func(scale, x, y int) (*pb.Target, error) {
+			return setup.BuildTarget(w, h, *target, *rectRaw, *colorRaw, *bgRaw, scale, x, y)
 		}
+		cfg.Scale = *scale
+		cfg.MaxScale = *maxScale
+	}
+	if autoPlace {
 		cfg.MoveEvery = *move
 		cfg.MoveBadRatio = *moveBad
 		cfg.MoveStep = *moveStep
+	}
+	if sizing {
+		cfg.PxPerToken = *pxToken
 	}
 	bot := pb.New(cfg)
 	for _, t := range store.Persisted() {

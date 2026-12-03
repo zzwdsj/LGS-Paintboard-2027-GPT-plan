@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -58,14 +59,23 @@ type Config struct {
 	OnPaint func(PaintEvent)
 	OnStats func(Stats)
 
-	// Rebuild rebuilds the target at a new top-left offset. When set together
-	// with MoveEvery, the bot automatically relocates the picture when the
-	// current area keeps being overwritten.
-	Rebuild      func(x, y int) (*Target, error)
+	// Rebuild rebuilds the target at a scale and top-left offset. When set
+	// together with MoveEvery, the bot automatically relocates the picture when
+	// the current area keeps being overwritten. When PxPerToken is positive the
+	// bot also re-sizes the picture to match the number of tokens.
+	Rebuild      func(scale, x, y int) (*Target, error)
 	MoveEvery    time.Duration // 0 disables automatic relocation
 	MoveBadRatio float64       // overwrite ratio that triggers a move
 	MoveStep     int           // placement search grid step in pixels
 	MoveMargin   int           // placement margin from the board edge
+
+	// Token-count based sizing. Scale is the initial upscale factor,
+	// PxPerToken the number of foreground pixels one token can hold, and
+	// MaxScale a hard upper bound. Resizes are rare by design: the token count
+	// must settle and a large change must be needed before the target is rebuilt.
+	Scale      int
+	PxPerToken int
+	MaxScale   int
 }
 
 // Bot keeps one WebSocket connection alive and paints the target picture.
@@ -88,6 +98,18 @@ type Bot struct {
 	tgt        *Target
 	nextMove   time.Time
 	initialPos bool // the first canvas snapshot still has to pick a position
+
+	// Relocation pacing: a move needs sustained evidence and the next checks
+	// back off exponentially while the picture keeps being overwritten.
+	badStreak  int
+	moveStreak int
+
+	// Token-count based sizing state.
+	scale      int
+	lastToken  time.Time
+	lastResize time.Time
+	resizes    int
+	nextResize time.Time
 }
 
 const (
@@ -98,8 +120,23 @@ const (
 	clockMarginUs = 100_000
 
 	// moveMinSamples is the amount of live sonar evidence needed before a
-	// region can be judged contested.
-	moveMinSamples = 60
+	// region can be judged contested. moveBadStreak is how many consecutive
+	// surveys have to agree before the picture actually moves, so a single
+	// noisy sample never triggers a relocation.
+	moveMinSamples = 200
+	moveBadStreak  = 2
+	// winningRatio skips relocation while the foreground is already this
+	// complete: abandoning visible progress is worse than a contested area.
+	winningRatio = 0.6
+
+	// Token-count sizing is deliberately slow. A resize resets all progress,
+	// so the token count must be stable for tokenSettle, resizes are at least
+	// resizeCooldown apart, and at most maxResizes are performed per run.
+	resizeCheckEvery = 30 * time.Second
+	tokenSettle      = 3 * time.Minute
+	resizeCooldown   = 10 * time.Minute
+	maxResizes       = 3
+	resizeMinRatio   = 1.5
 )
 
 type recordKind uint8
@@ -147,11 +184,20 @@ func New(cfg Config) *Bot {
 		b.cfg.MoveMargin = 8
 	}
 	if cfg.MoveBadRatio <= 0 {
-		b.cfg.MoveBadRatio = 0.35
+		b.cfg.MoveBadRatio = 0.5
 	}
 	if cfg.Rebuild != nil && cfg.MoveEvery > 0 {
 		b.initialPos = true
 	}
+	if cfg.Scale < 1 {
+		b.cfg.Scale = 1
+	}
+	if cfg.MaxScale < cfg.Scale {
+		b.cfg.MaxScale = cfg.Scale
+	}
+	b.scale = b.cfg.Scale
+	b.lastToken = time.Now()
+	b.nextResize = time.Now().Add(resizeCheckEvery)
 	for i := range cfg.Tokens {
 		uid := uint32(0)
 		if i < len(cfg.UIDs) {
@@ -193,6 +239,7 @@ func (b *Bot) AddToken(secret [16]byte) (uint16, bool) {
 	tk := &Token{Slot: slot, Secret: secret}
 	b.toks = append(b.toks, tk)
 	b.bySlot[slot] = tk
+	b.lastToken = time.Now()
 	if b.eng != nil {
 		// b.toks may have been reallocated by append, so hand the engine the
 		// current slice instead of calling Repartition on a stale header.
@@ -291,6 +338,7 @@ func (b *Bot) runOnce(ctx context.Context) error {
 			if b.rules == nil {
 				continue
 			}
+			b.maybeResize()
 			b.maybeRelocate(false)
 			b.pump(conn)
 			if time.Since(lastStat) > 15*time.Second {
@@ -536,6 +584,10 @@ func (b *Bot) onTick(t *Tick) {
 // directly fetched canvas (snapshot diffs plus public changes) with live
 // overwrite evidence reported by the tokens' sonar. The first call picks the
 // initial position from the canvas alone.
+//
+// Relocation is deliberately conservative: a move needs several consecutive bad
+// surveys, is skipped while the logo is already mostly complete, and backs off
+// exponentially when the new spot turns out to be contested as well.
 func (b *Bot) maybeRelocate(initial bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -557,6 +609,7 @@ func (b *Bot) maybeRelocate(initial bool) {
 		b.nextMove = now.Add(b.cfg.MoveEvery)
 		b.board.DecayHeat()
 		if b.eng.Phase() != 0 {
+			b.badStreak, b.moveStreak = 0, 0
 			return // background covers the whole board; moving is pointless
 		}
 	}
@@ -586,22 +639,31 @@ func (b *Bot) maybeRelocate(initial bool) {
 		if bad+good > 0 {
 			overwrite = float64(bad) / float64(bad+good)
 		}
-		contested := bad+good >= moveMinSamples && overwrite > b.cfg.MoveBadRatio
-		crowded := curHeat > 8000 && curHeat > newHeat*2+800
-		b.log.Printf("survey: logo (%d,%d) %dx%d heat %d->%d, overwrite %.2f (%d/%d), contested=%v crowded=%v",
-			x0, y0, iw, ih, curHeat, newHeat, overwrite, bad, bad+good, contested, crowded)
-		if !contested && !crowded {
+		if bad+good >= moveMinSamples && overwrite > b.cfg.MoveBadRatio {
+			b.badStreak++
+		} else {
+			b.badStreak = 0
+		}
+		contested := b.badStreak >= moveBadStreak
+		crowded := curHeat > 8000 && newHeat*2+1000 < curHeat
+		done, total := b.foregroundProgressLocked()
+		progress := 0.0
+		if total > 0 {
+			progress = float64(done) / float64(total)
+		}
+		b.log.Printf("survey: logo (%d,%d) %dx%d heat %d->%d, overwrite %.2f (%d/%d), done %.0f%%, contested=%v crowded=%v",
+			x0, y0, iw, ih, curHeat, newHeat, overwrite, bad, bad+good, progress*100, contested, crowded)
+		if progress >= winningRatio || (!contested && !crowded) {
+			b.badStreak, b.moveStreak = 0, 0
+			return
+		}
+		if p.X == x0 && p.Y == y0 {
 			return
 		}
 	}
-	if p.X == x0 && p.Y == y0 {
-		b.initialPos = false
-		b.nextMove = time.Now().Add(b.cfg.MoveEvery)
-		return
-	}
-	tgt, err := b.cfg.Rebuild(p.X, p.Y)
+	tgt, err := b.cfg.Rebuild(b.scale, p.X, p.Y)
 	if err != nil {
-		b.log.Printf("place: rebuild at (%d,%d): %v", p.X, p.Y, err)
+		b.log.Printf("place: rebuild at (%d,%d) scale %d: %v", p.X, p.Y, b.scale, err)
 		return
 	}
 	if tgt.W != b.board.W || tgt.H != b.board.H {
@@ -611,16 +673,158 @@ func (b *Bot) maybeRelocate(initial bool) {
 	if initial {
 		heat, _, _ := b.board.RegionScore(x0, y0, iw, ih)
 		b.log.Printf("placement: logo (%d,%d) -> (%d,%d), old heat %d", x0, y0, p.X, p.Y, heat)
+		b.moveStreak = 0
 	} else {
 		_, bad, good := b.board.RegionScore(x0, y0, iw, ih)
 		heat, _, _ := b.board.RegionScore(p.X, p.Y, iw, ih)
+		ov := 0.0
+		if bad+good > 0 {
+			ov = float64(bad) / float64(bad+good)
+		}
 		b.log.Printf("relocate: logo (%d,%d) -> (%d,%d), overwrite %.2f (%d/%d), new heat %d",
-			x0, y0, p.X, p.Y, float64(bad)/float64(bad+good), bad, bad+good, heat)
+			x0, y0, p.X, p.Y, ov, bad, bad+good, heat)
+		b.moveStreak++
 	}
 	b.tgt = tgt
 	b.eng.SetTarget(tgt)
 	b.board.ResetLive()
 	b.initialPos = false
+	b.badStreak = 0
+	cooldown := b.cfg.MoveEvery
+	for i := 0; i < b.moveStreak && i < 3; i++ {
+		cooldown *= 2
+	}
+	b.nextMove = time.Now().Add(cooldown)
+}
+
+// foregroundProgressLocked reports how many foreground pixels already hold the
+// target colour. The caller must hold b.mu.
+func (b *Bot) foregroundProgressLocked() (done, total int) {
+	if b.tgt == nil {
+		return 0, 0
+	}
+	end := b.tgt.PhaseEnd
+	if end <= 0 || end > b.tgt.Len() {
+		end = b.tgt.Len()
+	}
+	for pos := 0; pos < end; pos++ {
+		c, ok := b.board.Belief(b.tgt.Idx[pos])
+		if ok && c == b.tgt.Colors[pos] {
+			done++
+		}
+	}
+	return done, end
+}
+
+// pickScale returns the integer scale whose foreground pixel count best matches
+// the token capacity, in log space so over- and under-sizing are symmetric.
+func pickScale(baseFg, capacity float64, maxScale int) int {
+	if baseFg <= 0 || capacity <= 0 || maxScale < 1 {
+		return 1
+	}
+	best, bestErr := 1, math.MaxFloat64
+	for s := 1; s <= maxScale; s++ {
+		e := math.Abs(math.Log(float64(s*s) * baseFg / capacity))
+		if e < bestErr {
+			best, bestErr = s, e
+		}
+	}
+	return best
+}
+
+// maybeResize re-sizes the picture when the token count no longer matches it.
+// A resize discards all progress, so it only happens after the token count has
+// been stable for a while, at most once per resizeCooldown, and only when the
+// new size differs enough to justify the cost.
+func (b *Bot) maybeResize() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.nextResize = time.Now().Add(resizeCheckEvery)
+	if b.cfg.Rebuild == nil || b.cfg.PxPerToken <= 0 || b.tgt == nil || b.eng == nil {
+		return
+	}
+	if b.initialPos || b.eng.Phase() != 0 {
+		return
+	}
+	n := len(b.toks)
+	if n == 0 || b.tgt.SrcW <= 0 || b.tgt.SrcH <= 0 {
+		return
+	}
+	if time.Since(b.lastToken) < tokenSettle {
+		return
+	}
+	if b.resizes >= maxResizes {
+		return
+	}
+	if b.resizes > 0 && time.Since(b.lastResize) < resizeCooldown {
+		return
+	}
+	cur := b.scale
+	if cur < 1 {
+		cur = 1
+	}
+	fgCur := b.tgt.ForegroundCount()
+	if fgCur <= 0 {
+		return
+	}
+	base := float64(fgCur) / float64(cur*cur) // foreground pixels at scale 1
+	capacity := float64(n) * float64(b.cfg.PxPerToken)
+	maxScale := b.cfg.MaxScale
+	if maxScale < cur {
+		maxScale = cur
+	}
+	maxFit := b.board.W / b.tgt.SrcW
+	if v := b.board.H / b.tgt.SrcH; v < maxFit {
+		maxFit = v
+	}
+	if maxFit < 1 {
+		maxFit = 1
+	}
+	if maxScale > maxFit {
+		maxScale = maxFit
+	}
+	best := pickScale(base, capacity, maxScale)
+	if best == cur {
+		return
+	}
+	ratio := float64(best*best) / float64(cur*cur)
+	if ratio < resizeMinRatio && ratio > 1/resizeMinRatio {
+		return // change too small to be worth a rebuild
+	}
+	done, total := b.foregroundProgressLocked()
+	if best > cur && total > 0 && float64(done)/float64(total) >= 0.2 {
+		return // do not throw away visible progress just to enlarge
+	}
+	offX, offY := b.tgt.OffX, b.tgt.OffY
+	if maxX := b.board.W - b.tgt.SrcW*best; offX > maxX {
+		offX = maxX
+	}
+	if maxY := b.board.H - b.tgt.SrcH*best; offY > maxY {
+		offY = maxY
+	}
+	if offX < 0 {
+		offX = 0
+	}
+	if offY < 0 {
+		offY = 0
+	}
+	tgt, err := b.cfg.Rebuild(best, offX, offY)
+	if err != nil {
+		b.log.Printf("resize: rebuild scale %d at (%d,%d): %v", best, offX, offY, err)
+		return
+	}
+	if tgt.W != b.board.W || tgt.H != b.board.H {
+		b.log.Printf("resize: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
+		return
+	}
+	b.log.Printf("resize: scale %d -> %d (%d tokens, fg %d -> %d px)", cur, best, n, fgCur, tgt.ForegroundCount())
+	b.tgt = tgt
+	b.eng.SetTarget(tgt)
+	b.board.ResetLive()
+	b.scale = best
+	b.lastResize = time.Now()
+	b.resizes++
+	b.badStreak, b.moveStreak = 0, 0
 	b.nextMove = time.Now().Add(b.cfg.MoveEvery)
 }
 
@@ -695,7 +899,7 @@ func (b *Bot) logStats() {
 	}
 	b.log.Printf("stats: bound %d/%d, painted %d ok / %d rejected, public v%d, target %d px (wrong %d, unknown %d)",
 		bound, total, b.eng.PaintsOK, b.eng.PaintsReject, b.board.Version,
-		b.cfg.Target.Len(), knownWrong, unknown)
+		tgt.Len(), knownWrong, unknown)
 	if b.cfg.OnStats != nil {
 		b.cfg.OnStats(Stats{
 			Tokens:       total,
@@ -703,18 +907,18 @@ func (b *Bot) logStats() {
 			PaintsOK:     b.eng.PaintsOK,
 			PaintsReject: b.eng.PaintsReject,
 			Version:      b.board.Version,
-			TargetPx:     b.cfg.Target.Len(),
+			TargetPx:     tgt.Len(),
 		})
 	}
 	if b.cfg.Debug && (knownWrong > 0 || unknown > 0) {
-		for pos := 0; pos < b.cfg.Target.Len(); pos++ {
-			idx := b.cfg.Target.Idx[pos]
+		for pos := 0; pos < tgt.Len(); pos++ {
+			idx := tgt.Idx[pos]
 			c, ok := b.board.Belief(idx)
-			if ok && c == b.cfg.Target.Colors[pos] {
+			if ok && c == tgt.Colors[pos] {
 				continue
 			}
 			b.log.Printf("  target idx=%d want=%08x got=%08x known=%v beltick=%d",
-				idx, b.cfg.Target.Colors[pos], c, ok, b.board.belTick[idx])
+				idx, tgt.Colors[pos], c, ok, b.board.belTick[idx])
 		}
 	}
 }
