@@ -22,7 +22,7 @@ func testServer(t *testing.T) (*Server, *Store, *pb.Bot) {
 	}
 	tgt := pb.BuildTarget(8, 6, func(x, y int) (uint32, bool) { return pb.RGBA(0, 0, 0), true })
 	bot := pb.New(pb.Config{Server: "https://example.invalid", Target: tgt, Logger: logger})
-	srv, err := NewServer(store, bot, logger)
+	srv, err := NewServer(store, bot, logger, "https://example.invalid")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,6 +213,84 @@ func TestStatsEndpoint(t *testing.T) {
 	// Static assets are served from the embedded FS.
 	if w := do(t, h, "GET", "/", ""); w.Code != http.StatusOK {
 		t.Fatalf("index = %d", w.Code)
+	}
+}
+
+func TestClaimWithAccessKey(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	store, err := NewStore(t.TempDir(), 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt := pb.BuildTarget(8, 6, func(x, y int) (uint32, bool) { return pb.RGBA(0, 0, 0), true })
+	bot := pb.New(pb.Config{Server: "https://example.invalid", Target: tgt, Logger: logger})
+
+	spoken := tokenHex(0x7a)
+	var gotUID uint32
+	var gotKey string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/paint-token" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			UID       uint32 `json:"uid"`
+			AccessKey string `json:"access_key"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		gotUID, gotKey = req.UID, req.AccessKey
+		if req.AccessKey != "good-key" {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"error":"BAD_ACCESS_KEY"}`)
+			return
+		}
+		io.WriteString(w, `{"paint_token":"`+spoken+`"}`)
+	}))
+	defer upstream.Close()
+
+	srv, err := NewServer(store, bot, logger, upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	w := do(t, h, "POST", "/api/claim", `{"uid":12345,"access_key":"good-key"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("claim status = %d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Result     submitResult `json:"result"`
+		PaintToken string       `json:"paint_token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if gotUID != 12345 || gotKey != "good-key" {
+		t.Fatalf("upstream saw uid=%d key=%q", gotUID, gotKey)
+	}
+	if !resp.Result.OK || resp.Result.Status != "queued" {
+		t.Fatalf("claim result = %+v", resp.Result)
+	}
+	if resp.PaintToken != spoken {
+		t.Fatalf("paint_token = %q, want %q", resp.PaintToken, spoken)
+	}
+	if !store.Exists(mustParse(t, spoken)) {
+		t.Fatal("claimed token should be stored")
+	}
+	if _, total := bot.Bound(); total != 1 {
+		t.Fatalf("bot tokens = %d, want 1", total)
+	}
+
+	// Missing access key is rejected before touching the upstream.
+	if w := do(t, h, "POST", "/api/claim", `{"uid":1}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing key = %d", w.Code)
+	}
+	if w := do(t, h, "POST", "/api/claim", `{"access_key":"good-key"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing uid = %d", w.Code)
+	}
+	// An upstream rejection is reported as a bad gateway.
+	if w := do(t, h, "POST", "/api/claim", `{"uid":2,"access_key":"bad"}`); w.Code != http.StatusBadGateway {
+		t.Fatalf("bad key = %d", w.Code)
 	}
 }
 

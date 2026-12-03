@@ -2,6 +2,7 @@ package webui
 
 import (
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -21,25 +22,28 @@ var staticFS embed.FS
 
 // Server exposes the web UI and its JSON API.
 type Server struct {
-	store *Store
-	bot   *pb.Bot
-	log   *log.Logger
-	lim   *limiter
-	fs    http.Handler
+	store  *Store
+	bot    *pb.Bot
+	log    *log.Logger
+	lim    *limiter
+	fs     http.Handler
+	server string
 }
 
-// NewServer wires the UI to a running bot.
-func NewServer(store *Store, bot *pb.Bot, logger *log.Logger) (*Server, error) {
+// NewServer wires the UI to a running bot. server is the paintboard base URL
+// used to claim paint tokens from submitted access keys.
+func NewServer(store *Store, bot *pb.Bot, logger *log.Logger, server string) (*Server, error) {
 	sub, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		return nil, err
 	}
 	return &Server{
-		store: store,
-		bot:   bot,
-		log:   logger,
-		lim:   newLimiter(),
-		fs:    http.FileServer(http.FS(sub)),
+		store:  store,
+		bot:    bot,
+		log:    logger,
+		lim:    newLimiter(),
+		fs:     http.FileServer(http.FS(sub)),
+		server: strings.TrimRight(server, "/"),
 	}, nil
 }
 
@@ -47,13 +51,23 @@ func NewServer(store *Store, bot *pb.Bot, logger *log.Logger) (*Server, error) {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/tokens", s.handleSubmit)
+	mux.HandleFunc("POST /api/claim", s.handleClaim)
 	mux.HandleFunc("GET /api/log", s.handleLog)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
 	})
-	mux.Handle("/", s.fs)
+	mux.Handle("/", noCache(s.fs))
 	return mux
+}
+
+// noCache keeps the single-page UI from sticking in a stale browser cache
+// after redeploys.
+func noCache(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+		h.ServeHTTP(w, r)
+	})
 }
 
 type submitResult struct {
@@ -108,40 +122,84 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		res.Masked = Masked(secret)
+		results = append(results, s.addToken(secret))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+// addToken registers a parsed paint token with the bot and the store.
+func (s *Server) addToken(secret [16]byte) submitResult {
+	res := submitResult{Masked: Masked(secret)}
+	if s.store.Exists(secret) {
+		res.OK = true
+		res.Status = "duplicate"
+		res.Message = "该 token 已提交过"
+		return res
+	}
+	if s.store.Full() {
+		res.Status = "full"
+		res.Message = "提交名额已满"
+		return res
+	}
+	if _, added := s.bot.AddToken(secret); !added {
 		if s.store.Exists(secret) {
 			res.OK = true
 			res.Status = "duplicate"
 			res.Message = "该 token 已提交过"
-			results = append(results, res)
-			continue
-		}
-		if s.store.Full() {
+		} else {
 			res.Status = "full"
-			res.Message = "提交名额已满"
-			results = append(results, res)
-			continue
+			res.Message = "画布槽位已满"
 		}
-		if _, added := s.bot.AddToken(secret); !added {
-			if s.store.Exists(secret) {
-				res.OK = true
-				res.Status = "duplicate"
-				res.Message = "该 token 已提交过"
-			} else {
-				res.Status = "full"
-				res.Message = "画布槽位已满"
-			}
-			results = append(results, res)
-			continue
-		}
-		st := s.store.Add(secret)
-		res.OK = true
-		res.ID = st.ID
-		res.Status = "queued"
-		res.Message = "已加入绘制队列，稍后自动绑定"
-		results = append(results, res)
-		s.log.Printf("webui: token %s submitted", st.ID)
+		return res
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	st := s.store.Add(secret)
+	res.OK = true
+	res.ID = st.ID
+	res.Status = "queued"
+	res.Message = "已加入绘制队列，稍后自动绑定"
+	s.log.Printf("webui: token %s submitted", st.ID)
+	return res
+}
+
+type claimRequest struct {
+	UID       uint32 `json:"uid"`
+	AccessKey string `json:"access_key"`
+}
+
+// handleClaim exchanges a Luogu uid + access key for a paint token and queues
+// it, so official deployments never need raw tokens pasted into the page.
+func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
+	if !s.lim.allow(clientIP(r), 20) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "请求过于频繁，请稍后再试"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	var req claimRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+		return
+	}
+	if req.UID == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请填写洛谷 UID"})
+		return
+	}
+	if strings.TrimSpace(req.AccessKey) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请填写 Access Key"})
+		return
+	}
+
+	secret, err := setup.ClaimTokenWithKey(s.server, req.UID, req.AccessKey)
+	if err != nil {
+		s.log.Printf("webui: claim uid=%d failed: %v", req.UID, err)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "申请 token 失败：" + err.Error()})
+		return
+	}
+	raw := hex.EncodeToString(secret[:])
+	res := s.addToken(secret)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"result":      res,
+		"paint_token": raw,
+	})
 }
 
 func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {

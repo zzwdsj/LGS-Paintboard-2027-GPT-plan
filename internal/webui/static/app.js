@@ -57,6 +57,43 @@ async function loadStats() {
 loadStats();
 setInterval(loadStats, 5000);
 
+/* ---------- claim by access key ---------- */
+
+$("#claim-btn").addEventListener("click", claimToken);
+
+async function claimToken() {
+  const uid = $("#uid-input").value.trim();
+  const key = $("#access-key-input").value.trim();
+  if (!/^\d+$/.test(uid) || !key) {
+    showResults([{ masked: "", ok: false, message: "请填写洛谷 UID 和 Access Key" }], $("#claim-results"));
+    return;
+  }
+  const btn = $("#claim-btn");
+  btn.disabled = true;
+  btn.textContent = "申请中…";
+  try {
+    const r = await fetch("/api/claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uid: Number(uid), access_key: key }),
+    });
+    const data = await r.json();
+    if (!r.ok) {
+      showResults([{ masked: "", ok: false, message: data.error || "申请失败" }], $("#claim-results"));
+    } else {
+      showResults([data.result || { masked: "", ok: false, message: "申请失败" }], $("#claim-results"));
+      if (data.paint_token) {
+        $("#log-token").value = data.paint_token;
+      }
+    }
+  } catch (_) {
+    showResults([{ masked: "", ok: false, message: "网络错误，请稍后重试" }], $("#claim-results"));
+  }
+  btn.disabled = false;
+  btn.textContent = "申请并提交";
+  loadStats();
+}
+
 /* ---------- submit ---------- */
 
 $("#submit-btn").addEventListener("click", submitTokens);
@@ -95,8 +132,7 @@ async function submitTokens() {
   loadStats();
 }
 
-function showResults(results) {
-  const ul = $("#submit-results");
+function showResults(results, ul = $("#submit-results")) {
   ul.innerHTML = "";
   for (const res of results) {
     const li = document.createElement("li");
@@ -156,7 +192,7 @@ async function refreshLog() {
   if (!data.found) {
     badge.textContent = "未找到";
     badge.className = "badge";
-    setMeta("这个 token 还没有提交记录。先到「提交 Token」页提交一次。", true);
+    setMeta("这个 token 还没有提交记录。先到「提交 Access Key」页申请一次。", true);
     table.classList.add("hidden");
     return;
   }

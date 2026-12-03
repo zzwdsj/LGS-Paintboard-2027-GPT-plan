@@ -232,6 +232,31 @@ textarea:focus, input:focus {
 
 .actions { display: flex; align-items: center; gap: 14px; margin-top: 14px; flex-wrap: wrap; }
 
+.claim-grid {
+  display: grid;
+  grid-template-columns: minmax(150px, 220px) 1fr;
+  gap: 14px;
+  margin: 14px 0 0;
+}
+
+.field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
+
+.manual {
+  margin-top: 22px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.manual summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13.5px;
+  margin-bottom: 10px;
+  user-select: none;
+}
+
+.manual summary:hover { color: var(--text); }
+
 button.primary {
   appearance: none;
   border: 0;
@@ -338,4 +363,5 @@ footer {
   .target-card img { max-width: 84px; }
   .topbar { padding-top: 18px; }
   .panel { padding: 18px; border-radius: 16px; }
+  .claim-grid { grid-template-columns: 1fr; }
 }

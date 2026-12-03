@@ -132,7 +132,7 @@ func run() error {
 		bot.AddToken(t)
 	}
 
-	srv, err := webui.NewServer(store, bot, logger)
+	srv, err := webui.NewServer(store, bot, logger, *server)
 	if err != nil {
 		return err
 	}

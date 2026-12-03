@@ -54,8 +54,23 @@ func FetchMeta(server string) (*Meta, error) {
 
 // ClaimToken asks the server to issue a paint token for uid.
 func ClaimToken(server string, uid uint32) ([16]byte, error) {
+	return ClaimTokenWithKey(server, uid, "")
+}
+
+// ClaimTokenWithKey asks the server to issue a paint token for uid, presenting
+// the Luogu access key when the server requires one. An empty access key keeps
+// the anonymous access_mode=none behaviour.
+func ClaimTokenWithKey(server string, uid uint32, accessKey string) ([16]byte, error) {
 	var zero [16]byte
-	body := strings.NewReader(fmt.Sprintf(`{"uid":%d}`, uid))
+	reqBody := struct {
+		UID       uint32 `json:"uid"`
+		AccessKey string `json:"access_key,omitempty"`
+	}{UID: uid, AccessKey: strings.TrimSpace(accessKey)}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return zero, err
+	}
+	body := strings.NewReader(string(payload))
 	c := &http.Client{Timeout: 30 * time.Second}
 	resp, err := c.Post(strings.TrimRight(server, "/")+"/api/paint-token", "application/json", body)
 	if err != nil {
