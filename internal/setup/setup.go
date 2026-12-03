@@ -154,8 +154,32 @@ func ResolveTokens(server, uidsRaw, tokensRaw string, meta *Meta) ([][16]byte, [
 }
 
 // BuildTarget builds the target picture either from a solid rectangle or an
-// image file scaled by an integer factor.
-func BuildTarget(w, h int, path, rectRaw, colorRaw string, scale, xOff, yOff int) (*pb.Target, error) {
+// image file scaled by an integer factor. bgRaw optionally paints the rest of
+// the board as a background layer after the main target is complete.
+func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, yOff int) (*pb.Target, error) {
+	var bgCol uint32
+	hasBG := false
+	switch strings.ToLower(strings.TrimSpace(bgRaw)) {
+	case "", "none", "off":
+	default:
+		col, err := ParseColor(bgRaw)
+		if err != nil {
+			return nil, fmt.Errorf("bad -bg: %w", err)
+		}
+		bgCol, hasBG = col, true
+	}
+	withBackground := func(fg func(x, y int) (uint32, bool)) *pb.Target {
+		if !hasBG {
+			return pb.BuildTarget(w, h, fg)
+		}
+		bg := func(x, y int) (uint32, bool) {
+			if _, ok := fg(x, y); ok {
+				return 0, false
+			}
+			return bgCol, true
+		}
+		return pb.BuildLayeredTarget(w, h, fg, bg)
+	}
 	if rectRaw != "" {
 		var x, y, rw, rh int
 		if _, err := fmt.Sscanf(rectRaw, "%d,%d,%d,%d", &x, &y, &rw, &rh); err != nil {
@@ -165,7 +189,7 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw string, scale, xOff, yOff int
 		if err != nil {
 			return nil, err
 		}
-		return pb.BuildTarget(w, h, func(px, py int) (uint32, bool) {
+		return withBackground(func(px, py int) (uint32, bool) {
 			if px >= x && px < x+rw && py >= y && py < y+rh {
 				return col, true
 			}
@@ -221,7 +245,7 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw string, scale, xOff, yOff int
 			}
 		}
 	}
-	return pb.BuildTarget(w, h, func(px, py int) (uint32, bool) {
+	return withBackground(func(px, py int) (uint32, bool) {
 		i := py*w + px
 		return grid[i], mask[i]
 	}), nil

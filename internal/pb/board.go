@@ -174,28 +174,24 @@ func (b *Board) Belief(idx uint32) (uint32, bool) {
 
 // Target is the picture we want to draw, in Hilbert-curve order.
 type Target struct {
-	W, H   int
-	Idx    []uint32 // pixel index, sorted along the Hilbert curve
-	Colors []uint32 // desired colour, parallel to Idx
-	Pos    []int32  // pixel index -> position in Idx, or -1
+	W, H     int
+	Idx      []uint32 // pixel index, sorted along the Hilbert curve
+	Colors   []uint32 // desired colour, parallel to Idx
+	Pos      []int32  // pixel index -> position in Idx, or -1
+	PhaseEnd int      // end of the foreground layer; 0 means single phase
 }
 
 // Len returns the number of target pixels.
 func (t *Target) Len() int { return len(t.Idx) }
 
-// BuildTarget collects every pixel accepted by keep and sorts them along a
-// Hilbert curve so that consecutive entries are spatially close.
-func BuildTarget(w, h int, keep func(x, y int) (uint32, bool)) *Target {
-	t := &Target{W: w, H: h, Pos: make([]int32, w*h)}
-	for i := range t.Pos {
-		t.Pos[i] = -1
-	}
-	type entry struct {
-		d   uint32
-		idx uint32
-		col uint32
-	}
-	items := make([]entry, 0, w*h/4)
+type targetEntry struct {
+	d   uint32
+	idx uint32
+	col uint32
+}
+
+func collectTarget(w, h int, keep func(x, y int) (uint32, bool)) []targetEntry {
+	items := make([]targetEntry, 0, w*h/4)
 	n := uint32(1)
 	for n < uint32(maxInt(w, h)) {
 		n <<= 1
@@ -207,16 +203,44 @@ func BuildTarget(w, h int, keep func(x, y int) (uint32, bool)) *Target {
 			if !ok {
 				continue
 			}
-			items = append(items, entry{hilbertXY(uint32(x), uint32(y), pow), uint32(y*w + x), col})
+			items = append(items, targetEntry{hilbertXY(uint32(x), uint32(y), pow), uint32(y*w + x), col})
 		}
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].d < items[j].d })
+	return items
+}
+
+// BuildTarget collects every pixel accepted by keep and sorts them along a
+// Hilbert curve so that consecutive entries are spatially close.
+func BuildTarget(w, h int, keep func(x, y int) (uint32, bool)) *Target {
+	return BuildLayeredTarget(w, h, keep, nil)
+}
+
+// BuildLayeredTarget builds a two-phase target. The foreground is painted
+// first; once every foreground pixel is correct the scheduler moves on to the
+// background. PhaseEnd records where the foreground ends.
+func BuildLayeredTarget(w, h int, fg, bg func(x, y int) (uint32, bool)) *Target {
+	fgItems := collectTarget(w, h, fg)
+	var bgItems []targetEntry
+	if bg != nil {
+		bgItems = collectTarget(w, h, bg)
+	}
+	t := &Target{W: w, H: h, Pos: make([]int32, w*h), PhaseEnd: 0}
+	for i := range t.Pos {
+		t.Pos[i] = -1
+	}
+	items := make([]targetEntry, 0, len(fgItems)+len(bgItems))
+	items = append(items, fgItems...)
+	items = append(items, bgItems...)
 	t.Idx = make([]uint32, len(items))
 	t.Colors = make([]uint32, len(items))
 	for i, e := range items {
 		t.Idx[i] = e.idx
 		t.Colors[i] = e.col
 		t.Pos[e.idx] = int32(i)
+	}
+	if bg != nil {
+		t.PhaseEnd = len(fgItems)
 	}
 	return t
 }

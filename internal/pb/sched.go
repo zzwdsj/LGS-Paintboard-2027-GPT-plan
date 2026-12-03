@@ -26,12 +26,16 @@ type Token struct {
 // pays the distance penalty. Once a chunk is clean a token joins a global
 // auction that repairs known-wrong pixels, choosing the cheapest one
 // (base cooldown + distance) first.
+//
+// A layered target is painted in two phases: the foreground logo first, then
+// the background once every logo pixel is known to be correct.
 type Engine struct {
 	T      *Target
 	B      *Board
 	Tokens []*Token
 	Rules  *Rules
 
+	phase        int
 	pendingUntil []uint64
 	PaintsOK     uint64
 	PaintsReject uint64
@@ -45,14 +49,37 @@ func NewEngine(t *Target, b *Board, tokens []*Token, rules *Rules) *Engine {
 	return e
 }
 
-// Repartition cuts the target into one contiguous Hilbert-ordered chunk per
-// token. Call it after the token set changes.
+// Repartition cuts the active phase into one contiguous Hilbert-ordered chunk
+// per token. Call it after the token set changes.
 func (e *Engine) Repartition() {
-	n := e.T.Len()
+	n := e.activeEnd()
 	for i, tk := range e.Tokens {
 		tk.ChunkStart = i * n / len(e.Tokens)
 		tk.ChunkEnd = (i + 1) * n / len(e.Tokens)
 	}
+}
+
+// activeEnd is the exclusive end of the phase currently being painted.
+func (e *Engine) activeEnd() int {
+	if e.phase == 0 && e.T.PhaseEnd > 0 {
+		return e.T.PhaseEnd
+	}
+	return e.T.Len()
+}
+
+// advanceIfDone switches from the foreground to the background once every
+// foreground pixel is known to be correct.
+func (e *Engine) advanceIfDone() {
+	if e.phase != 0 || e.T.PhaseEnd <= 0 {
+		return
+	}
+	for pos := 0; pos < e.T.PhaseEnd; pos++ {
+		if e.needsPixel(e.T.Idx[pos], e.T.Colors[pos]) {
+			return
+		}
+	}
+	e.phase = 1
+	e.Repartition()
 }
 
 // SetTokens replaces the token list (which may have been reallocated by the
@@ -64,6 +91,7 @@ func (e *Engine) SetTokens(tokens []*Token) {
 
 // Step returns the paints that should be sent right now (server time nowUs).
 func (e *Engine) Step(nowUs uint64) []Paint {
+	e.advanceIfDone()
 	var out []Paint
 	for _, tk := range e.Tokens {
 		if !tk.Bound || tk.Pending > 0 {
@@ -119,7 +147,7 @@ func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
 	}
 	bestPos := int32(-1)
 	bestCost := uint64(math.MaxUint64)
-	for pos := 0; pos < e.T.Len(); pos++ {
+	for pos := 0; pos < e.activeEnd(); pos++ {
 		idx := e.T.Idx[pos]
 		if e.pendingUntil[idx] > nowUs {
 			continue

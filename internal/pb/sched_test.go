@@ -108,3 +108,66 @@ func TestEngineAssignsDisjointChunks(t *testing.T) {
 		t.Fatalf("chunks %d-%d %d-%d", t1.ChunkStart, t1.ChunkEnd, t2.ChunkStart, t2.ChunkEnd)
 	}
 }
+
+func TestLayeredTargetPaintsForegroundFirst(t *testing.T) {
+	const w, h = 4, 4
+	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, x < w/2 },
+		func(x, y int) (uint32, bool) { return bgCol, x >= w/2 },
+	)
+	if tgt.PhaseEnd != w*h/2 || tgt.Len() != w*h {
+		t.Fatalf("phaseEnd=%d len=%d", tgt.PhaseEnd, tgt.Len())
+	}
+	b := NewBoard(w, h)
+	rules := &Rules{W: w, H: h, C0Us: 1000, KUs: 100}
+	tk := &Token{Slot: 0, Bound: true}
+	e := NewEngine(tgt, b, []*Token{tk}, rules)
+
+	now := uint64(10_000)
+	for i := 0; i < w*h/2; i++ {
+		paints := e.Step(now)
+		if len(paints) != 1 {
+			t.Fatalf("fg step %d: %d paints", i, len(paints))
+		}
+		p := paints[0]
+		if int(p.Idx)%w >= w/2 || p.Color != fgCol {
+			t.Fatalf("painted background early: idx=%d color=%x", p.Idx, p.Color)
+		}
+		e.OnResult(tk, StatusOK, 0, now)
+		tk.HasBrush = true
+		tk.BrushIdx = p.Idx
+		tk.BrushT = now
+		b.applyObs(p.Idx, p.Color, now)
+		now += 10_000
+	}
+	paints := e.Step(now)
+	if len(paints) != 1 {
+		t.Fatalf("after fg: %d paints", len(paints))
+	}
+	if int(paints[0].Idx)%w < w/2 || paints[0].Color != bgCol {
+		t.Fatalf("expected background paint, got idx=%d color=%x", paints[0].Idx, paints[0].Color)
+	}
+}
+
+func TestLayeredTargetSkipsCleanForeground(t *testing.T) {
+	const w, h = 4, 4
+	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, x < w/2 },
+		func(x, y int) (uint32, bool) { return bgCol, x >= w/2 },
+	)
+	b := NewBoard(w, h)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w/2; x++ {
+			b.applyObs(uint32(y*w+x), fgCol, 100)
+		}
+	}
+	rules := &Rules{W: w, H: h, C0Us: 1000, KUs: 100}
+	tk := &Token{Slot: 0, Bound: true}
+	e := NewEngine(tgt, b, []*Token{tk}, rules)
+	paints := e.Step(5000)
+	if len(paints) != 1 || int(paints[0].Idx)%w < w/2 || paints[0].Color != bgCol {
+		t.Fatalf("expected background paint, got %+v", paints)
+	}
+}
