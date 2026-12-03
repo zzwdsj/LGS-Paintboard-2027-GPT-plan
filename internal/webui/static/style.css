@@ -84,16 +84,39 @@ header.topbar, main, footer {
 
 .ext-link {
   align-self: center;
-  padding-bottom: 2px;
-  color: var(--muted);
-  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: 2px;
+  padding: 5px 10px;
+  color: var(--text);
+  font-size: 12.5px;
+  letter-spacing: 0.02em;
   text-decoration: none;
-  border-bottom: 1px solid transparent;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
 .ext-link:hover {
-  color: var(--text);
-  border-bottom-color: var(--ink);
+  border-color: var(--ink);
+  background: var(--surface-dim);
+}
+
+.ext-link:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.ext-arrow {
+  font-size: 12px;
+  color: var(--muted);
+  transition: transform 0.15s ease, color 0.15s ease;
+}
+
+.ext-link:hover .ext-arrow {
+  color: var(--ink);
+  transform: translate(2px, -2px);
 }
 
 main { padding-top: 34px; padding-bottom: 48px; }
