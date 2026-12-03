@@ -36,11 +36,51 @@ type Entry struct {
 
 // TokenState is what the UI knows about one submitted token.
 type TokenState struct {
-	ID      string
-	Secret  [16]byte
-	Added   time.Time
-	Status  string // queued, bound, invalid
-	Entries []Entry
+	ID     string
+	Secret [16]byte
+	Added  time.Time
+	Status string // queued, bound, invalid
+	ring   entryRing
+}
+
+// entryRing keeps the most recent entryCap entries without shifting the slice
+// on every paint. A plain append-then-reslice would copy 400 structs per record,
+// which is thousands of copies a second across all tokens.
+type entryRing struct {
+	buf  []Entry
+	head int // index of the oldest entry; only non-zero once the ring is full
+}
+
+func (r *entryRing) push(e Entry) {
+	if len(r.buf) < entryCap {
+		r.buf = append(r.buf, e)
+		return
+	}
+	r.buf[r.head] = e
+	r.head++
+	if r.head == entryCap {
+		r.head = 0
+	}
+}
+
+// empty reports whether the ring has no entries.
+func (r *entryRing) empty() bool { return len(r.buf) == 0 }
+
+// list returns the entries oldest first.
+func (r *entryRing) list() []Entry {
+	if r.head == 0 {
+		return r.buf
+	}
+	out := make([]Entry, 0, len(r.buf))
+	out = append(out, r.buf[r.head:]...)
+	out = append(out, r.buf[:r.head]...)
+	return out
+}
+
+// set replaces the ring contents with entries (oldest first).
+func (r *entryRing) set(entries []Entry) {
+	r.buf = append(r.buf[:0], entries...)
+	r.head = 0
 }
 
 type tokenFile struct {
@@ -222,9 +262,10 @@ func (s *Store) Snapshot(id string) (tokenView, bool) {
 	if !ok {
 		return tokenView{}, false
 	}
-	entries := make([]Entry, 0, len(st.Entries))
-	for i := len(st.Entries) - 1; i >= 0; i-- {
-		e := st.Entries[i]
+	entries := make([]Entry, 0, len(st.ring.buf))
+	// Walk the ring backwards so the newest entry comes first.
+	for i := len(st.ring.buf) - 1; i >= 0; i-- {
+		e := st.ring.buf[(st.ring.head+i)%len(st.ring.buf)]
 		e.Text = pb.StatusName(e.Status)
 		entries = append(entries, e)
 	}
@@ -271,7 +312,7 @@ func (s *Store) flush() {
 	s.mu.Lock()
 	todo := make(map[string][]Entry, len(s.dirty))
 	for id := range s.dirty {
-		todo[id] = append([]Entry(nil), s.byID[id].Entries...)
+		todo[id] = s.byID[id].ring.list()
 	}
 	s.dirty = make(map[string]bool)
 	s.mu.Unlock()
@@ -294,10 +335,7 @@ func (s *Store) flush() {
 }
 
 func (s *Store) pushLocked(st *TokenState, e Entry) {
-	st.Entries = append(st.Entries, e)
-	if len(st.Entries) > entryCap {
-		st.Entries = append(st.Entries[:0], st.Entries[len(st.Entries)-entryCap:]...)
-	}
+	st.ring.push(e)
 	s.dirty[st.ID] = true
 }
 
@@ -313,7 +351,7 @@ func (s *Store) loadEntries(st *TokenState) {
 	if len(list) > entryCap {
 		list = list[len(list)-entryCap:]
 	}
-	st.Entries = list
+	st.ring.set(list)
 }
 
 func (s *Store) persistRegistryLocked() {

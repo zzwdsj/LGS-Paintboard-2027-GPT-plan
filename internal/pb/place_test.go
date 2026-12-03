@@ -43,10 +43,14 @@ func TestBestPlacementPrefersQuietArea(t *testing.T) {
 func TestEngineSetTargetRestartsForeground(t *testing.T) {
 	const w, h = 4, 4
 	fg, bg := RGBA(1, 2, 3), RGBA(4, 5, 6)
-	tgt := BuildLayeredTarget(w, h,
-		func(x, y int) (uint32, bool) { return fg, true },
-		func(x, y int) (uint32, bool) { return bg, true },
-	)
+	// The two layers are disjoint, as in a real logo: the foreground is the
+	// left half, the background fills the rest.
+	fgKeep := func(x, y int) (uint32, bool) { return fg, x < w/2 }
+	bgKeep := func(x, y int) (uint32, bool) { return bg, x >= w/2 }
+	tgt := BuildLayeredTarget(w, h, fgKeep, bgKeep)
+	if tgt.PhaseEnd != w*h/2 || tgt.Len() != w*h {
+		t.Fatalf("phaseEnd=%d len=%d", tgt.PhaseEnd, tgt.Len())
+	}
 	b := NewBoard(w, h)
 	for i := uint32(0); i < w*h; i++ {
 		b.applyObs(i, bg, 100)
@@ -65,8 +69,7 @@ func TestEngineSetTargetRestartsForeground(t *testing.T) {
 	// engine back to the foreground layer.
 	newFg := RGBA(7, 8, 9)
 	fresh := BuildLayeredTarget(w, h,
-		func(x, y int) (uint32, bool) { return newFg, true },
-		func(x, y int) (uint32, bool) { return bg, true },
+		func(x, y int) (uint32, bool) { return newFg, x < w/2 }, bgKeep,
 	)
 	eng.SetTarget(fresh)
 	if eng.Phase() != 0 {
@@ -82,6 +85,9 @@ func TestObserveSonarCountsOverwrites(t *testing.T) {
 	// Pixel 5 was painted by us and is believed correct.
 	b.applyObs(5, white, 100)
 	eng := NewEngine(tgt, b, []*Token{{Slot: 0, Bound: true}}, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	// Only pixels we actually painted count as "our work" in the survey; mark
+	// pixel 5 as painted so the overwrite is attributed to us.
+	eng.attempted[tgt.Pos[5]] = true
 	tick := &Tick{R: 0, TickNo: 101, Sonars: []Sonar{{Center: 5, Colors: []uint32{RGBA(9, 9, 9)}}}}
 	eng.ObserveSonar(tick)
 	if _, bad, ok := b.RegionScore(0, 0, w, h); bad != 1 || ok != 0 {

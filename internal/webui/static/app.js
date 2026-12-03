@@ -37,6 +37,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     $("#panel-submit").classList.toggle("hidden", panel !== "submit");
     $("#panel-logs").classList.toggle("hidden", panel !== "logs");
     if (panel === "logs") refreshLog();
+    syncTimer();
   });
 });
 
@@ -55,7 +56,9 @@ async function loadStats() {
 }
 
 loadStats();
-setInterval(loadStats, 5000);
+setInterval(() => {
+  if (!document.hidden) loadStats();
+}, 5000);
 
 /* ---------- submit tokens / access keys ---------- */
 
@@ -66,6 +69,27 @@ function isToken(s) {
 }
 
 $("#claim-btn").addEventListener("click", submitCredentials);
+
+// Ctrl/Cmd+Enter submits from the textarea, plain Enter from the UID field.
+$("#credential-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+    e.preventDefault();
+    submitCredentials();
+  }
+});
+$("#uid-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    submitCredentials();
+  }
+});
+$("#log-token").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    currentToken = $("#log-token").value.trim();
+    refreshLog();
+  }
+});
 
 async function submitCredentials() {
   const raw = $("#credential-input").value;
@@ -156,7 +180,7 @@ syncTimer();
 function syncTimer() {
   if (logTimer) { clearInterval(logTimer); logTimer = null; }
   const on = $("#auto-refresh").checked && !$("#panel-logs").classList.contains("hidden");
-  if (on) logTimer = setInterval(refreshLog, 3000);
+  if (on) logTimer = setInterval(() => { if (!document.hidden) refreshLog(); }, 3000);
 }
 
 async function refreshLog() {

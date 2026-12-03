@@ -455,13 +455,23 @@ func (b *Bot) handle(ev event) {
 			ev.rules.W, ev.rules.H, float64(ev.rules.C0Us)/1e6,
 			float64(ev.rules.KUs)/1e6, ev.rules.R, ev.rules.TPS, ev.rules.PublicDelayMs, ev.rules.Strict())
 	case MsgSnapshot:
+		// ApplySnapshot replaces the whole belief; hold b.mu because AddToken
+		// (HTTP goroutine) reads the board through the engine.
+		b.mu.Lock()
 		b.board.ApplySnapshot(ev.snap)
+		if b.eng != nil {
+			b.eng.Recount()
+		}
+		b.mu.Unlock()
 		b.maybeRelocate(true)
 		if b.cfg.Debug {
 			b.log.Printf("snapshot v%d", ev.snap.Version)
 		}
 	case MsgPublic:
-		if err := b.board.ApplyPublic(ev.pub); err != nil {
+		b.mu.Lock()
+		err := b.board.ApplyPublic(ev.pub)
+		b.mu.Unlock()
+		if err != nil {
 			b.log.Printf("apply public: %v", err)
 		}
 	case MsgTick:
@@ -632,7 +642,7 @@ func (b *Bot) maybeRelocate(initial bool) {
 			return
 		}
 		b.nextMove = now.Add(interval)
-		b.board.DecayHeat()
+		b.board.AgeSignals()
 		if b.eng.Phase() != 0 {
 			b.badStreak, b.moveStreak = 0, 0
 			return // background covers the whole board; moving is pointless
@@ -664,30 +674,65 @@ func (b *Bot) maybeRelocate(initial bool) {
 		// token sonar survey. Either sustained overwrites of our pixels or a
 		// clearly hotter area than the best alternative justifies a move.
 		curHeat, bad, good := b.board.RegionScore(x0, y0, iw, ih)
-		newHeat, _, _ := b.board.RegionScore(p.X, p.Y, iw, ih)
+		newHeat, newBad, newGood := b.board.RegionScore(p.X, p.Y, iw, ih)
 		overwrite := 0.0
 		if bad+good > 0 {
 			overwrite = float64(bad) / float64(bad+good)
 		}
-		if bad+good >= moveMinSamples && overwrite > badRatio {
+		newOverwrite := 0.0
+		if newBad+newGood > 0 {
+			newOverwrite = float64(newBad) / float64(newBad+newGood)
+		}
+		done, total := b.foregroundProgressLocked()
+		progress := 0.0
+		if total > 0 {
+			progress = float64(done) / float64(total)
+		}
+		// The more of the logo is already painted, the stronger the evidence must
+		// be before it is worth abandoning that work.
+		need := badRatio + 0.2*progress
+		if need > 0.85 {
+			need = 0.85
+		}
+		// Sonar only reports pixels we painted and that are still correct, so a
+		// heavily contested logo yields fewer samples over time. Scale the floor
+		// with the picture: a handful of overwrites in a 40k-pixel logo is noise,
+		// not evidence.
+		minSamples := uint64(moveMinSamples)
+		if fg := b.tgt.ForegroundCount(); fg/50 > moveMinSamples {
+			minSamples = uint64(fg / 50)
+		}
+		if bad+good >= minSamples && overwrite > need {
 			b.badStreak++
 		} else {
 			b.badStreak = 0
 		}
 		contested := b.badStreak >= streakNeed
 		crowded := useCrowded && curHeat > 8000 && newHeat*2+1000 < curHeat
-		done, total := b.foregroundProgressLocked()
-		progress := 0.0
-		if total > 0 {
-			progress = float64(done) / float64(total)
-		}
-		b.log.Printf("survey: logo (%d,%d) %dx%d heat %d->%d, overwrite %.2f (%d/%d), done %.0f%%, contested=%v crowded=%v",
-			x0, y0, iw, ih, curHeat, newHeat, overwrite, bad, bad+good, progress*100, contested, crowded)
+		b.log.Printf("survey: logo (%d,%d) %dx%d heat %d->%d, overwrite %.2f->%.2f (%d/%d, need %d), done %.0f%%, contested=%v crowded=%v",
+			x0, y0, iw, ih, curHeat, newHeat, overwrite, newOverwrite, bad, bad+good, minSamples, progress*100, contested, crowded)
 		if progress >= winningRatio || (!contested && !crowded) {
 			b.badStreak, b.moveStreak = 0, 0
 			return
 		}
+		// A move throws away the current position; only take it when the best
+		// alternative is actually quieter (or was never attacked), not merely
+		// somewhere else. This stops the logo from wandering inside a contested
+		// area, which is the usual outcome of comparing two equally bad spots.
+		destKnown := newBad+newGood >= minSamples
+		if destKnown && newOverwrite+0.15 > overwrite {
+			b.log.Printf("survey: stay, best alternative (%d,%d) is not quieter (%.2f vs %.2f)",
+				p.X, p.Y, newOverwrite, overwrite)
+			// Keep the evidence instead of discarding it: the area is still
+			// contested, so the next survey should be able to move immediately
+			// once a quieter spot shows up rather than waiting for a fresh streak.
+			if b.badStreak > streakNeed-1 {
+				b.badStreak = streakNeed - 1
+			}
+			return
+		}
 		if p.X == x0 && p.Y == y0 {
+			b.badStreak = 0
 			return
 		}
 	}
@@ -821,7 +866,37 @@ func (b *Bot) maybeResize() {
 		return
 	}
 	base := float64(fgCur) / float64(cur*cur) // foreground pixels at scale 1
-	capacity := float64(n) * float64(pxPerToken)
+	// Attack-aware budget: the decayed sonar survey estimates how often our
+	// pixels are overwritten per second. On a quiet canvas the budget equals the
+	// full token capacity; under sustained attack it shrinks the picture instead
+	// of chasing pixels we cannot hold.
+	attack := 0.0
+	if b.cfg.MoveEvery > 0 {
+		window := b.cfg.MoveEvery.Seconds()
+		if b.strict {
+			window *= 3
+		}
+		if window > 0 {
+			// Only the area the logo occupies matters here; background churn
+			// should not shrink the foreground budget.
+			x0, y0 := b.tgt.OffX, b.tgt.OffY
+			iw, ih := b.tgt.SrcW*cur, b.tgt.SrcH*cur
+			if _, badSum, _ := b.board.RegionScore(x0, y0, iw, ih); badSum > 0 {
+				attack = float64(badSum) / (float64(fgCur) * window)
+				if attack > 2 {
+					attack = 2
+				}
+			}
+		}
+	}
+	var c0, k uint64
+	if b.rules != nil {
+		c0, k = b.rules.C0Us, b.rules.KUs
+	}
+	budget := BudgetPixels(n, attack, SizingModel{C0Us: c0, KUs: k, MaxPxPerToken: pxPerToken})
+	if budget <= 0 {
+		budget = n * pxPerToken
+	}
 	maxScale := b.cfg.MaxScale
 	if maxScale < cur {
 		maxScale = cur
@@ -836,7 +911,7 @@ func (b *Bot) maybeResize() {
 	if maxScale > maxFit {
 		maxScale = maxFit
 	}
-	best := pickScale(base, capacity, maxScale)
+	best := pickScale(base, float64(budget), maxScale)
 	if best == cur {
 		return
 	}
@@ -870,7 +945,8 @@ func (b *Bot) maybeResize() {
 		b.log.Printf("resize: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
 		return
 	}
-	b.log.Printf("resize: scale %d -> %d (%d tokens, %d px/token, fg %d -> %d px)", cur, best, n, pxPerToken, fgCur, tgt.ForegroundCount())
+	b.log.Printf("resize: scale %d -> %d (%d tokens, %d px/token, attack %.3f/s, budget %d px, fg %d -> %d px)",
+		cur, best, n, pxPerToken, attack, budget, fgCur, tgt.ForegroundCount())
 	b.tgt = tgt
 	b.eng.SetTarget(tgt)
 	b.board.ResetLive()
@@ -940,25 +1016,29 @@ func (b *Bot) logStats() {
 		}
 	}
 	total := len(b.toks)
-	tgt := b.tgt
+	tgtPx := 0
+	if b.tgt != nil {
+		tgtPx = b.tgt.Len()
+	}
 	fgDone, fgTotal := b.foregroundProgressLocked()
 	layer := b.eng.Phase()
+	// Read the exact belief counters instead of rescanning the canvas: the
+	// engine already maintains them on every belief update. wrongFG/wrongBG count
+	// every pixel that still needs a stroke, including never-observed ones.
+	missing := int(b.eng.wrongFG + b.eng.wrongBG)
+	known := int(b.eng.knownFG + b.eng.knownBG)
 	b.mu.Unlock()
-	knownWrong, unknown := 0, 0
-	if tgt != nil {
-		for pos := 0; pos < tgt.Len(); pos++ {
-			idx := tgt.Idx[pos]
-			c, ok := b.board.Belief(idx)
-			if !ok {
-				unknown++
-			} else if c != tgt.Colors[pos] {
-				knownWrong++
-			}
-		}
+	unknown := tgtPx - known
+	if unknown < 0 {
+		unknown = 0
+	}
+	knownWrong := missing - unknown
+	if knownWrong < 0 {
+		knownWrong = 0
 	}
 	b.log.Printf("stats: bound %d/%d, painted %d ok / %d rejected, public v%d, layer %d, fg %d/%d, target %d px (wrong %d, unknown %d)",
 		bound, total, b.eng.PaintsOK, b.eng.PaintsReject, b.board.Version, layer,
-		fgDone, fgTotal, tgt.Len(), knownWrong, unknown)
+		fgDone, fgTotal, tgtPx, knownWrong, unknown)
 	if b.cfg.OnStats != nil {
 		b.cfg.OnStats(Stats{
 			Tokens:       total,
@@ -966,10 +1046,11 @@ func (b *Bot) logStats() {
 			PaintsOK:     b.eng.PaintsOK,
 			PaintsReject: b.eng.PaintsReject,
 			Version:      b.board.Version,
-			TargetPx:     tgt.Len(),
+			TargetPx:     tgtPx,
 		})
 	}
-	if b.cfg.Debug && (knownWrong > 0 || unknown > 0) {
+	if b.cfg.Debug && (knownWrong > 0 || unknown > 0) && b.tgt != nil {
+		tgt := b.tgt
 		for pos := 0; pos < tgt.Len(); pos++ {
 			idx := tgt.Idx[pos]
 			c, ok := b.board.Belief(idx)

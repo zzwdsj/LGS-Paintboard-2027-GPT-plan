@@ -36,6 +36,11 @@ type Board struct {
 	ignore  map[uint32]bool
 	liveBad []uint32 // sonar saw a previously-correct pixel overwritten
 	liveOK  []uint32 // sonar confirmed a previously-correct pixel
+
+	// onChange, when set, reports a deduplicated belief transition. The
+	// scheduler uses it to keep exact wrong-pixel counters without rescanning
+	// the whole canvas on every step.
+	onChange func(idx uint32, before uint32, beforeKnown bool, after uint32, afterKnown bool)
 }
 
 // NewBoard creates an empty board of the given size.
@@ -125,10 +130,14 @@ func (b *Board) RegionScore(x, y, w, h int) (heat, bad, ok uint64) {
 	return heat, bad, ok
 }
 
-// DecayHeat ages the canvas heat map so placement follows recent churn.
-func (b *Board) DecayHeat() {
+// AgeSignals halves the canvas heat and the sonar survey counters so placement
+// follows recent churn instead of remembering the whole match. Without this the
+// live counters would also eventually overflow on a long session.
+func (b *Board) AgeSignals() {
 	for i := range b.heat {
 		b.heat[i] /= 2
+		b.liveBad[i] /= 2
+		b.liveOK[i] /= 2
 	}
 }
 
@@ -141,6 +150,12 @@ func (b *Board) ResetLive() {
 
 // ApplySnapshot replaces the public picture and its history layers.
 func (b *Board) ApplySnapshot(s *Snapshot) {
+	// A snapshot rewrites every belief at once, so per-pixel change callbacks
+	// would just be overwritten by the Recount the caller performs afterwards.
+	// Suppressing the hook avoids hundreds of thousands of pointless calls.
+	hook := b.onChange
+	b.onChange = nil
+	defer func() { b.onChange = hook }()
 	if b.W != s.W || b.H != s.H {
 		ignore := b.ignore
 		*b = *NewBoard(s.W, s.H)
@@ -270,9 +285,13 @@ func (b *Board) applyObs(idx uint32, color uint32, tick uint64) {
 	if tick < b.belTick[i] {
 		return
 	}
+	before, wasKnown := b.bel[i], b.known[i]
 	b.bel[i] = color
 	b.belTick[i] = tick
 	b.known[i] = true
+	if b.onChange != nil && (!wasKnown || before != color) {
+		b.onChange(idx, before, wasKnown, color, true)
+	}
 }
 
 // Belief returns the freshest known colour of a pixel.
@@ -407,6 +426,21 @@ func BuildLayeredTarget(w, h int, fg, bg func(x, y int) (uint32, bool)) *Target 
 	for i := range t.Pos {
 		t.Pos[i] = -1
 	}
+	// Drop background entries that the foreground already claims: a pixel can
+	// only be painted with one colour, and counting it twice would inflate Len
+	// and make Pos ambiguous.
+	owned := make(map[uint32]bool, len(fgItems))
+	for _, e := range fgItems {
+		owned[e.idx] = true
+	}
+	dropped := bgItems[:0]
+	for _, e := range bgItems {
+		if owned[e.idx] {
+			continue
+		}
+		dropped = append(dropped, e)
+	}
+	bgItems = dropped
 	items := make([]targetEntry, 0, len(fgItems)+len(bgItems))
 	items = append(items, fgItems...)
 	items = append(items, bgItems...)

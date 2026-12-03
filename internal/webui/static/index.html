@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>洛谷冬日画板GPT计划</title>
-<link rel="stylesheet" href="/style.css?v=4">
+<link rel="stylesheet" href="/style.css?v=6">
 <link rel="icon" href="/target.png">
 </head>
 <body>
@@ -46,12 +46,12 @@
     <p class="hint">粘贴 paint token（32 位十六进制）或 <a href="https://pbk.ikale.io" target="_blank" rel="noreferrer">Access Key</a>，多个用逗号或换行分隔。Access Key 需配合洛谷 UID 使用。</p>
 
     <label class="field-label" for="credential-input">Token / Access Key</label>
-    <textarea id="credential-input" spellcheck="false" placeholder="粘贴 paint token 或 Access Key…"></textarea>
+    <textarea id="credential-input" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="粘贴 paint token 或 Access Key…"></textarea>
 
     <div class="form-row">
       <div class="field">
         <label class="field-label" for="uid-input">洛谷 UID（提交 Access Key 时必填）</label>
-        <input id="uid-input" inputmode="numeric" autocomplete="off" placeholder="例如 123456">
+        <input id="uid-input" inputmode="numeric" maxlength="10" autocomplete="off" placeholder="例如 123456">
       </div>
       <div class="actions">
         <button class="primary" id="claim-btn">提交</button>
@@ -59,8 +59,7 @@
       </div>
     </div>
 
-    <ul class="results" id="claim-results"></ul>
-  </section>
+    <ul class="results" id="claim-results"></ul>  </section>
 
   <section class="panel hidden" id="panel-logs">
     <div class="panel-head">
@@ -94,6 +93,6 @@
   </div>
 </footer>
 
-<script src="/app.js?v=4"></script>
+<script src="/app.js?v=6"></script>
 </body>
 </html>

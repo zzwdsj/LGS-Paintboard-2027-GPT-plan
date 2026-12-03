@@ -49,6 +49,31 @@ func TestEngineFillsChunk(t *testing.T) {
 	}
 }
 
+func TestWrongCountersFollowBelief(t *testing.T) {
+	const w, h = 8, 8
+	col := RGBA(7, 7, 7)
+	tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) { return col, true })
+	b := NewBoard(w, h)
+	tk := &Token{Slot: 0, Bound: true, HasBrush: true}
+	e := NewEngine(tgt, b, []*Token{tk}, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	if e.wrongFG != w*h {
+		t.Fatalf("initial wrong = %d, want %d", e.wrongFG, w*h)
+	}
+	for i := uint32(0); i < w*h; i++ {
+		b.applyObs(i, col, 100)
+	}
+	if e.wrongFG != 0 {
+		t.Fatalf("wrong after fill = %d, want 0", e.wrongFG)
+	}
+	b.applyObs(3, RGBA(9, 9, 9), 200)
+	if e.wrongFG != 1 {
+		t.Fatalf("wrong after overwrite = %d, want 1", e.wrongFG)
+	}
+	if got := e.Step(5000); len(got) == 0 || got[0].Idx != 3 {
+		t.Fatalf("engine did not repair the overwritten pixel: %+v", got)
+	}
+}
+
 func TestEngineRepairsWrongPixels(t *testing.T) {
 	const w, h = 4, 4
 	want := RGBA(1, 2, 3)

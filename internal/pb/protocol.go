@@ -436,7 +436,20 @@ func ParseTick(p []byte) (*Tick, error) {
 }
 
 // DiamondOffsets returns the sonar cell offsets (dy, dx) in wire order.
+// Results are cached per radius: TICK arrives up to tps times a second and the
+// offsets only depend on the radius.
 func DiamondOffsets(r int) [][2]int {
+	if r < 0 {
+		r = 0
+	}
+	sonarOffsetsMu.Lock()
+	defer sonarOffsetsMu.Unlock()
+	if sonarOffsets == nil {
+		sonarOffsets = make(map[int][][2]int, 8)
+	}
+	if off, ok := sonarOffsets[r]; ok {
+		return off
+	}
 	out := make([][2]int, 0, 2*r*r+2*r+1)
 	for dy := -r; dy <= r; dy++ {
 		span := r - abs(dy)
@@ -444,8 +457,14 @@ func DiamondOffsets(r int) [][2]int {
 			out = append(out, [2]int{dy, dx})
 		}
 	}
+	sonarOffsets[r] = out
 	return out
 }
+
+var (
+	sonarOffsetsMu sync.Mutex
+	sonarOffsets   map[int][][2]int
+)
 
 func abs(v int) int {
 	if v < 0 {
