@@ -82,6 +82,20 @@ header.topbar, main, footer {
   border-bottom-color: var(--ink);
 }
 
+.ext-link {
+  align-self: center;
+  padding-bottom: 2px;
+  color: var(--muted);
+  font-size: 13px;
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+}
+
+.ext-link:hover {
+  color: var(--text);
+  border-bottom-color: var(--ink);
+}
+
 main { padding-top: 34px; padding-bottom: 48px; }
 
 .hero {
