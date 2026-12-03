@@ -1,0 +1,279 @@
+// Package setup holds the shared command line helpers for the paintboard
+// tools: server metadata, token claiming and target construction.
+package setup
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"paintboard/internal/pb"
+)
+
+// Meta is the subset of /api/meta used by the clients.
+type Meta struct {
+	Protocol int `json:"protocol"`
+	Board    struct {
+		Width  int `json:"width"`
+		Height int `json:"height"`
+	} `json:"board"`
+	Issuance struct {
+		AccessMode string `json:"access_mode"`
+	} `json:"issuance"`
+}
+
+// FetchMeta reads the server metadata document.
+func FetchMeta(server string) (*Meta, error) {
+	c := &http.Client{Timeout: 20 * time.Second}
+	resp, err := c.Get(strings.TrimRight(server, "/") + "/api/meta")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("meta: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	var m Meta
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// ClaimToken asks the server to issue a paint token for uid.
+func ClaimToken(server string, uid uint32) ([16]byte, error) {
+	var zero [16]byte
+	body := strings.NewReader(fmt.Sprintf(`{"uid":%d}`, uid))
+	c := &http.Client{Timeout: 30 * time.Second}
+	resp, err := c.Post(strings.TrimRight(server, "/")+"/api/paint-token", "application/json", body)
+	if err != nil {
+		return zero, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != 200 {
+		return zero, fmt.Errorf("HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	var r struct {
+		PaintToken string `json:"paint_token"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return zero, err
+	}
+	return ParseUUID(r.PaintToken)
+}
+
+// ParseUUID decodes a 32 hex digit token, with or without dashes.
+func ParseUUID(s string) ([16]byte, error) {
+	var out [16]byte
+	s = strings.ReplaceAll(strings.TrimSpace(s), "-", "")
+	if len(s) != 32 {
+		return out, fmt.Errorf("want 32 hex digits, got %d", len(s))
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		return out, err
+	}
+	copy(out[:], b)
+	return out, nil
+}
+
+// MaskToken shortens a raw token string for display in messages.
+func MaskToken(s string) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "-", "")
+	if len(s) < 12 {
+		return "****"
+	}
+	return s[:4] + "…" + s[len(s)-4:]
+}
+
+// ResolveTokens turns the -tokens/-uids flags into paint tokens. When explicit
+// tokens are given they are used as-is; otherwise one token is claimed per uid
+// (only possible when the server has access_mode=none).
+func ResolveTokens(server, uidsRaw, tokensRaw string, meta *Meta) ([][16]byte, []uint32, error) {
+	if strings.TrimSpace(tokensRaw) != "" {
+		var out [][16]byte
+		for _, part := range strings.Split(tokensRaw, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			t, err := ParseUUID(part)
+			if err != nil {
+				return nil, nil, fmt.Errorf("bad token %q: %w", part, err)
+			}
+			out = append(out, t)
+		}
+		if len(out) == 0 {
+			return nil, nil, errors.New("no paint tokens")
+		}
+		return out, nil, nil
+	}
+
+	var uids []uint32
+	for _, part := range strings.Split(uidsRaw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		v, err := strconv.ParseUint(part, 10, 32)
+		if err != nil {
+			return nil, nil, fmt.Errorf("bad uid %q", part)
+		}
+		uids = append(uids, uint32(v))
+	}
+	if len(uids) == 0 {
+		return nil, nil, errors.New("provide -tokens or -uids (or PB_TOKENS / PB_UIDS)")
+	}
+	if meta.Issuance.AccessMode != "none" {
+		return nil, nil, fmt.Errorf("server access_mode=%q needs a captcha or luogu access key; provide -tokens",
+			meta.Issuance.AccessMode)
+	}
+	out := make([][16]byte, 0, len(uids))
+	for _, uid := range uids {
+		t, err := ClaimToken(server, uid)
+		if err != nil {
+			return nil, nil, fmt.Errorf("claim uid %d: %w", uid, err)
+		}
+		out = append(out, t)
+		fmt.Printf("claimed paint token for uid %d\n", uid)
+	}
+	return out, uids, nil
+}
+
+// BuildTarget builds the target picture either from a solid rectangle or an
+// image file scaled by an integer factor.
+func BuildTarget(w, h int, path, rectRaw, colorRaw string, scale, xOff, yOff int) (*pb.Target, error) {
+	if rectRaw != "" {
+		var x, y, rw, rh int
+		if _, err := fmt.Sscanf(rectRaw, "%d,%d,%d,%d", &x, &y, &rw, &rh); err != nil {
+			return nil, fmt.Errorf("bad -rect %q", rectRaw)
+		}
+		col, err := ParseColor(colorRaw)
+		if err != nil {
+			return nil, err
+		}
+		return pb.BuildTarget(w, h, func(px, py int) (uint32, bool) {
+			if px >= x && px < x+rw && py >= y && py < y+rh {
+				return col, true
+			}
+			return 0, false
+		}), nil
+	}
+	if path == "" {
+		return nil, errors.New("provide -target <image> or -rect x,y,w,h")
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	img, _, err := image.Decode(f)
+	if err != nil {
+		return nil, err
+	}
+	if scale < 1 {
+		scale = 1
+	}
+	b := img.Bounds()
+	iw, ih := b.Dx()*scale, b.Dy()*scale
+	if xOff < 0 {
+		xOff = (w - iw) / 2
+	}
+	if yOff < 0 {
+		yOff = (h - ih) / 2
+	}
+	grid := make([]uint32, w*h)
+	mask := make([]bool, w*h)
+	for y := 0; y < b.Dy(); y++ {
+		for x := 0; x < b.Dx(); x++ {
+			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			if a < 0x8000 {
+				continue
+			}
+			col := pb.RGBA(uint8(r>>8), uint8(g>>8), uint8(bl>>8))
+			for dy := 0; dy < scale; dy++ {
+				py := yOff + y*scale + dy
+				if py < 0 || py >= h {
+					continue
+				}
+				for dx := 0; dx < scale; dx++ {
+					px := xOff + x*scale + dx
+					if px < 0 || px >= w {
+						continue
+					}
+					grid[py*w+px] = col
+					mask[py*w+px] = true
+				}
+			}
+		}
+	}
+	return pb.BuildTarget(w, h, func(px, py int) (uint32, bool) {
+		i := py*w + px
+		return grid[i], mask[i]
+	}), nil
+}
+
+// ParseColor converts "#rrggbb" to a protocol colour.
+func ParseColor(s string) (uint32, error) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "#")
+	if len(s) != 6 {
+		return 0, fmt.Errorf("bad colour %q (want #rrggbb)", s)
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return 0, err
+	}
+	return pb.PackedRGB(uint32(v)), nil
+}
+
+// Env returns the environment variable or a default.
+func Env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+// EnvInt is Env for integers.
+func EnvInt(k string, def int) int {
+	if v := os.Getenv(k); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+// EnvBool is Env for booleans.
+func EnvBool(k string, def bool) bool {
+	if v := os.Getenv(k); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
+	}
+	return def
+}
+
+// EnvDuration is Env for durations.
+func EnvDuration(k string, def time.Duration) time.Duration {
+	if v := os.Getenv(k); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+	return def
+}

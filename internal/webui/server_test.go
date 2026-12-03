@@ -1,0 +1,228 @@
+package webui
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"paintboard/internal/pb"
+)
+
+func testServer(t *testing.T) (*Server, *Store, *pb.Bot) {
+	t.Helper()
+	logger := log.New(io.Discard, "", 0)
+	store, err := NewStore(t.TempDir(), 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt := pb.BuildTarget(8, 6, func(x, y int) (uint32, bool) { return pb.RGBA(0, 0, 0), true })
+	bot := pb.New(pb.Config{Server: "https://example.invalid", Target: tgt, Logger: logger})
+	srv, err := NewServer(store, bot, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, store, bot
+}
+
+func do(t *testing.T, h http.Handler, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var r *http.Request
+	if body == "" {
+		r = httptest.NewRequest(method, target, nil)
+	} else {
+		r = httptest.NewRequest(method, target, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func tokenHex(b byte) string {
+	var s [16]byte
+	for i := range s {
+		s[i] = b
+	}
+	return hex.EncodeToString(s[:])
+}
+
+func TestSubmitAndLog(t *testing.T) {
+	srv, store, bot := testServer(t)
+	h := srv.Handler()
+	secret := tokenHex(0x3c)
+
+	w := do(t, h, "POST", "/api/tokens", `{"tokens":["`+secret+`"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("submit status = %d body=%s", w.Code, w.Body.String())
+	}
+	var sub struct {
+		Results []submitResult `json:"results"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &sub); err != nil {
+		t.Fatal(err)
+	}
+	if len(sub.Results) != 1 || !sub.Results[0].OK || sub.Results[0].Status != "queued" {
+		t.Fatalf("results = %+v", sub.Results)
+	}
+	id := sub.Results[0].ID
+	if id == "" {
+		t.Fatal("submit result should carry an id")
+	}
+
+	// The bot must know the token and the store must be able to find it.
+	if bound, total := bot.Bound(); total != 1 {
+		t.Fatalf("bot tokens = %d (%d bound), want 1", total, bound)
+	}
+	if !store.Exists(mustParse(t, secret)) {
+		t.Fatal("store should contain the token")
+	}
+
+	// Append a bind + paint so the log has content.
+	ev := mustParse(t, secret)
+	store.OnBind(pb.BindEvent{Token: ev, Slot: 0, Status: pb.StatusOK})
+	store.OnPaint(pb.PaintEvent{Token: ev, Slot: 0, Tick: 7, Idx: 1, Status: pb.StatusOK})
+	store.SetStats(pb.Stats{PaintsOK: 5, PaintsReject: 1, Version: 3, TargetPx: 48})
+
+	w = do(t, h, "GET", "/api/log?token="+secret, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("log status = %d body=%s", w.Code, w.Body.String())
+	}
+	var logResp struct {
+		Found bool      `json:"found"`
+		Token tokenView `json:"token"`
+		Stats struct {
+			Tokens   int    `json:"tokens"`
+			Bound    int    `json:"bound"`
+			PaintsOK uint64 `json:"paints_ok"`
+			TargetPx int    `json:"target_px"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &logResp); err != nil {
+		t.Fatal(err)
+	}
+	if !logResp.Found {
+		t.Fatalf("log not found: %s", w.Body.String())
+	}
+	if logResp.Token.ID != id || logResp.Token.Status != "bound" {
+		t.Fatalf("token view = %+v", logResp.Token)
+	}
+	if len(logResp.Token.Entries) != 2 || logResp.Token.Entries[0].Kind != "paint" {
+		t.Fatalf("entries = %+v", logResp.Token.Entries)
+	}
+	if logResp.Stats.Tokens != 1 || logResp.Stats.PaintsOK != 5 {
+		t.Fatalf("stats = %+v", logResp.Stats)
+	}
+
+	// Duplicate submission is acknowledged without adding a second token.
+	w = do(t, h, "POST", "/api/tokens", `{"token":"`+secret+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("duplicate status = %d", w.Code)
+	}
+	var dup struct {
+		Results []submitResult `json:"results"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &dup)
+	if len(dup.Results) != 1 || !dup.Results[0].OK || dup.Results[0].Status != "duplicate" {
+		t.Fatalf("duplicate result = %+v", dup.Results)
+	}
+	bound, total := bot.Bound()
+	if total != 1 || bound != 0 {
+		t.Fatalf("bot tokens = %d (%d bound), want 1", total, bound)
+	}
+}
+
+func TestSubmitValidation(t *testing.T) {
+	srv, _, _ := testServer(t)
+	h := srv.Handler()
+
+	w := do(t, h, "POST", "/api/tokens", `{"tokens":[]}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("empty submit = %d", w.Code)
+	}
+	w = do(t, h, "POST", "/api/tokens", `not json`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("bad json submit = %d", w.Code)
+	}
+
+	w = do(t, h, "POST", "/api/tokens", `{"tokens":["nope"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("invalid token submit = %d", w.Code)
+	}
+	var res struct {
+		Results []submitResult `json:"results"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &res)
+	if len(res.Results) != 1 || res.Results[0].OK || res.Results[0].Status != "invalid" {
+		t.Fatalf("results = %+v", res.Results)
+	}
+
+	// Dashed UUIDs are accepted.
+	dashed := "3c3c3c3c-3c3c-3c3c-3c3c-3c3c3c3c3c3c"
+	w = do(t, h, "POST", "/api/tokens", `{"token":"`+dashed+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("dashed submit = %d", w.Code)
+	}
+	json.Unmarshal(w.Body.Bytes(), &res)
+	if len(res.Results) != 1 || !res.Results[0].OK || res.Results[0].Status != "queued" {
+		t.Fatalf("dashed results = %+v", res.Results)
+	}
+}
+
+func TestLogValidation(t *testing.T) {
+	srv, _, _ := testServer(t)
+	h := srv.Handler()
+
+	if w := do(t, h, "GET", "/api/log", ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing token = %d", w.Code)
+	}
+	if w := do(t, h, "GET", "/api/log?token=xyz", ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad token = %d", w.Code)
+	}
+	w := do(t, h, "GET", "/api/log?token="+tokenHex(0x99), "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("unknown token = %d", w.Code)
+	}
+	var resp struct {
+		Found bool `json:"found"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &resp)
+	if resp.Found {
+		t.Fatal("unknown token should not be found")
+	}
+}
+
+func TestStatsEndpoint(t *testing.T) {
+	srv, _, _ := testServer(t)
+	h := srv.Handler()
+	w := do(t, h, "GET", "/api/stats", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("stats = %d", w.Code)
+	}
+	var resp struct {
+		Running bool `json:"running"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &resp)
+	if !resp.Running {
+		t.Fatal("stats should report running")
+	}
+	// Static assets are served from the embedded FS.
+	if w := do(t, h, "GET", "/", ""); w.Code != http.StatusOK {
+		t.Fatalf("index = %d", w.Code)
+	}
+}
+
+func mustParse(t *testing.T, s string) [16]byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out [16]byte
+	copy(out[:], b)
+	return out
+}
