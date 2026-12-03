@@ -57,82 +57,78 @@ async function loadStats() {
 loadStats();
 setInterval(loadStats, 5000);
 
-/* ---------- claim by access key ---------- */
+/* ---------- submit tokens / access keys ---------- */
 
-$("#claim-btn").addEventListener("click", claimToken);
+const TOKEN_RE = /^[0-9a-fA-F]{32}$/;
 
-async function claimToken() {
-  const uid = $("#uid-input").value.trim();
-  const key = $("#access-key-input").value.trim();
-  if (!/^\d+$/.test(uid) || !key) {
-    showResults([{ masked: "", ok: false, message: "请填写洛谷 UID 和 Access Key" }], $("#claim-results"));
-    return;
-  }
-  const btn = $("#claim-btn");
-  btn.disabled = true;
-  btn.textContent = "申请中…";
-  try {
-    const r = await fetch("/api/claim", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ uid: Number(uid), access_key: key }),
-    });
-    const data = await r.json();
-    if (!r.ok) {
-      showResults([{ masked: "", ok: false, message: data.error || "申请失败" }], $("#claim-results"));
-    } else {
-      showResults([data.result || { masked: "", ok: false, message: "申请失败" }], $("#claim-results"));
-      if (data.paint_token) {
-        $("#log-token").value = data.paint_token;
-      }
-    }
-  } catch (_) {
-    showResults([{ masked: "", ok: false, message: "网络错误，请稍后重试" }], $("#claim-results"));
-  }
-  btn.disabled = false;
-  btn.textContent = "申请并提交";
-  loadStats();
+function isToken(s) {
+  return TOKEN_RE.test(s.replace(/-/g, ""));
 }
 
-/* ---------- submit ---------- */
+$("#claim-btn").addEventListener("click", submitCredentials);
 
-$("#submit-btn").addEventListener("click", submitTokens);
-
-async function submitTokens() {
-  const input = $("#token-input").value;
-  const list = input.split(/[\s,;，；]+/).map((s) => s.trim()).filter(Boolean);
-  if (list.length === 0) {
-    showResults([{ masked: "", ok: false, message: "请先填写 token" }]);
+async function submitCredentials() {
+  const raw = $("#credential-input").value;
+  const items = raw.split(/[\s,;，；]+/).map((s) => s.trim()).filter(Boolean);
+  if (items.length === 0) {
+    showResults([{ masked: "", ok: false, message: "请先粘贴 token 或 Access Key" }]);
     return;
   }
-  const btn = $("#submit-btn");
+  const tokens = items.filter(isToken);
+  const keys = items.filter((s) => !isToken(s));
+  const uid = $("#uid-input").value.trim();
+  if (keys.length > 0 && !/^\d+$/.test(uid)) {
+    showResults([{ masked: "", ok: false, message: "提交 Access Key 需要填写洛谷 UID" }]);
+    return;
+  }
+
+  const btn = $("#claim-btn");
   btn.disabled = true;
   btn.textContent = "提交中…";
+  const results = new Map();
   try {
-    const r = await fetch("/api/tokens", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tokens: list }),
-    });
-    const data = await r.json();
-    if (!r.ok) {
-      showResults([{ masked: "", ok: false, message: data.error || "提交失败" }]);
-    } else {
-      showResults(data.results || []);
-      const queued = (data.results || []).filter((x) => x.ok);
-      if (queued.length > 0 && list.length === 1) {
-        $("#log-token").value = list[0];
+    if (tokens.length > 0) {
+      const r = await fetch("/api/tokens", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tokens }),
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        const msg = data.error || "提交失败";
+        tokens.forEach((t) => results.set(t, { masked: "", ok: false, message: msg }));
+      } else {
+        tokens.forEach((t, i) => results.set(t, (data.results || [])[i] || { masked: "", ok: false, message: "未处理" }));
+      }
+    }
+    for (const key of keys) {
+      const r = await fetch("/api/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uid: Number(uid), access_key: key }),
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        results.set(key, { masked: "", ok: false, message: data.error || "申请失败" });
+      } else {
+        results.set(key, data.result || { masked: "", ok: false, message: "申请失败" });
+        if (data.paint_token) {
+          $("#log-token").value = data.paint_token;
+        }
       }
     }
   } catch (_) {
-    showResults([{ masked: "", ok: false, message: "网络错误，请稍后重试" }]);
+    items.forEach((it) => {
+      if (!results.has(it)) results.set(it, { masked: "", ok: false, message: "网络错误，请稍后重试" });
+    });
   }
+  showResults(items.map((it) => results.get(it) || { masked: "", ok: false, message: "未处理" }));
   btn.disabled = false;
   btn.textContent = "提交";
   loadStats();
 }
 
-function showResults(results, ul = $("#submit-results")) {
+function showResults(results, ul = $("#claim-results")) {
   ul.innerHTML = "";
   for (const res of results) {
     const li = document.createElement("li");
@@ -192,7 +188,7 @@ async function refreshLog() {
   if (!data.found) {
     badge.textContent = "未找到";
     badge.className = "badge";
-    setMeta("这个 token 还没有提交记录。先到「提交 Access Key」页申请一次。", true);
+    setMeta("这个 token 还没有提交记录。先到「提交 Token」页提交一次。", true);
     table.classList.add("hidden");
     return;
   }

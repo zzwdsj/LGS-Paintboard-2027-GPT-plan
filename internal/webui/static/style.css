@@ -234,28 +234,12 @@ textarea:focus, input:focus {
 
 .claim-grid {
   display: grid;
-  grid-template-columns: minmax(150px, 220px) 1fr;
+  grid-template-columns: minmax(200px, 320px);
   gap: 14px;
   margin: 14px 0 0;
 }
 
 .field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
-
-.manual {
-  margin-top: 22px;
-  padding-top: 16px;
-  border-top: 1px solid var(--line);
-}
-
-.manual summary {
-  cursor: pointer;
-  color: var(--muted);
-  font-size: 13.5px;
-  margin-bottom: 10px;
-  user-select: none;
-}
-
-.manual summary:hover { color: var(--text); }
 
 button.primary {
   appearance: none;

@@ -171,9 +171,10 @@ func ResolveTokens(server, uidsRaw, tokensRaw string, meta *Meta) ([][16]byte, [
 // BuildTarget builds the target picture either from a solid rectangle or an
 // image file scaled by an integer factor. bgRaw optionally paints the rest of
 // the board as a background layer after the main target is complete. halo is
-// the width in cells of a black ring painted around the image: cells just
-// outside the pattern that share its colour would otherwise merge with it on a
-// same-coloured canvas.
+// the width in cells of a ring painted around near-white parts of the pattern:
+// those pixels would otherwise merge with the white canvas. The ring uses the
+// background colour when one is set (so it blends away once the background is
+// painted) and falls back to black.
 func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, yOff, halo int) (*pb.Target, error) {
 	var bgCol uint32
 	hasBG := false
@@ -265,7 +266,11 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, y
 			}
 		}
 	}
-	addHalo(grid, mask, w, h, halo, pb.RGBA(0, 0, 0))
+	haloCol := pb.RGBA(0, 0, 0)
+	if hasBG && !isNearWhite(bgCol) {
+		haloCol = bgCol
+	}
+	addHalo(grid, mask, w, h, halo, haloCol)
 	t := withBackground(func(px, py int) (uint32, bool) {
 		i := py*w + px
 		return grid[i], mask[i]
@@ -274,12 +279,23 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, y
 	return t, nil
 }
 
-// addHalo paints a black ring halo cells wide around every opaque pixel. The
-// board starts out white and the logo is white too, so cells that touch the
-// pattern share its colour; covering them in black keeps the silhouette crisp
-// instead of letting it bleed into the canvas.
+// addHalo covers cells within halo cells of a near-white pattern pixel with
+// col. A white pattern would otherwise merge into the white canvas, so only
+// near-white pattern pixels need the ring; coloured patterns are visible on
+// their own and get no halo.
 func addHalo(grid []uint32, mask []bool, w, h, halo int, col uint32) {
 	if halo <= 0 {
+		return
+	}
+	light := make([]bool, len(grid))
+	anyLight := false
+	for i, ok := range mask {
+		if ok && isNearWhite(grid[i]) {
+			light[i] = true
+			anyLight = true
+		}
+	}
+	if !anyLight {
 		return
 	}
 	ring := make([]int, 0, 1024)
@@ -300,7 +316,7 @@ func addHalo(grid []uint32, mask []bool, w, h, halo int, col uint32) {
 					if nx < 0 || nx >= w {
 						continue
 					}
-					if mask[ny*w+nx] {
+					if light[ny*w+nx] {
 						found = true
 						break
 					}
@@ -315,6 +331,13 @@ func addHalo(grid []uint32, mask []bool, w, h, halo int, col uint32) {
 		grid[i] = col
 		mask[i] = true
 	}
+}
+
+// isNearWhite reports whether a packed colour is close enough to white to
+// disappear into the default white canvas.
+func isNearWhite(col uint32) bool {
+	const t = 0xe0
+	return col&0xff >= t && (col>>8)&0xff >= t && (col>>16)&0xff >= t
 }
 
 // ParseColor converts "#rrggbb" to a protocol colour.

@@ -45,7 +45,7 @@ func run() error {
 		moveStep = flag.Int("move-step", setup.EnvInt("PB_MOVE_STEP", 20), "auto placement search grid step in pixels")
 		pxToken  = flag.Int("px-per-token", setup.EnvInt("PB_PX_PER_TOKEN", 85), "foreground pixels one token should hold (0 = fixed scale)")
 		maxScale = flag.Int("max-scale", setup.EnvInt("PB_MAX_SCALE", 4), "upper bound for the automatic scale")
-		halo     = flag.Int("halo", setup.EnvInt("PB_HALO", 1), "black outline width in cells around the target pattern (0 = none)")
+		halo     = flag.Int("halo", setup.EnvInt("PB_HALO", 1), "ring width in cells around near-white pattern pixels (0 = none; uses the background colour when set)")
 		public   = flag.Bool("public", setup.EnvBool("PB_PUBLIC", true), "subscribe to the public board stream")
 		dur      = flag.Duration("duration", setup.EnvDuration("PB_DURATION", 0), "bot run time (0 = forever)")
 		debug    = flag.Bool("debug", setup.EnvBool("PB_DEBUG", false), "log every paint, result, brush and sonar")

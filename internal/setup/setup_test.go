@@ -65,3 +65,17 @@ func TestAddHaloRingsPattern(t *testing.T) {
 		t.Fatal("halo is wider than requested")
 	}
 }
+
+func TestAddHaloSkipsColouredPattern(t *testing.T) {
+	const w, h = 7, 7
+	grid := make([]uint32, w*h)
+	mask := make([]bool, w*h)
+	mask[3*w+3] = true
+	grid[3*w+3] = pb.RGBA(200, 30, 40)
+	addHalo(grid, mask, w, h, 1, pb.RGBA(0, 0, 0))
+	for i, ok := range mask {
+		if ok && i != 3*w+3 {
+			t.Fatalf("coloured pattern should not get a halo, got cell %d", i)
+		}
+	}
+}
