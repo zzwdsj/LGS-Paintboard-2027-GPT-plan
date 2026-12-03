@@ -1,0 +1,462 @@
+package pb
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// Config configures a Bot.
+type Config struct {
+	Server  string // http(s)://host[:port]
+	Tokens  [][16]byte
+	UIDs    []uint32 // used only for logging when Tokens is supplied directly
+	Target  *Target
+	Public  bool
+	Timeout time.Duration // 0 = run forever
+	Debug   bool
+	Logger  *log.Logger
+}
+
+// Bot keeps one WebSocket connection alive and paints the target picture.
+type Bot struct {
+	cfg   Config
+	log   *log.Logger
+	board *Board
+	rules *Rules
+	eng   *Engine
+	toks  []*Token
+
+	bySlot map[uint16]*Token
+	recs   []record
+
+	clockOff int64   // server UNIX microseconds minus local UNIX microseconds
+	clocks   []int64 // recent (brush.t - local send time) samples
+	stopAt   time.Time
+}
+
+const (
+	// clockSamples is how many OK round trips feed the offset estimate.
+	clockSamples = 32
+	// clockMarginUs keeps the estimate slightly behind the server so that a
+	// jittery upstream does not turn paints into COOLING rejects.
+	clockMarginUs = 100_000
+)
+
+type recordKind uint8
+
+const (
+	recBind recordKind = iota
+	recPaint
+)
+
+type record struct {
+	kind   recordKind
+	tk     *Token
+	idx    uint32
+	color  uint32
+	sendUs int64
+}
+
+type event struct {
+	kind  byte
+	rules *Rules
+	snap  *Snapshot
+	pub   *Public
+	tick  *Tick
+}
+
+// Run connects and paints until the configured timeout elapses.
+func Run(ctx context.Context, cfg Config) error {
+	if cfg.Logger == nil {
+		cfg.Logger = log.Default()
+	}
+	b := &Bot{cfg: cfg, log: cfg.Logger, board: NewBoard(cfg.Target.W, cfg.Target.H)}
+	for i := range cfg.Tokens {
+		uid := uint32(0)
+		if i < len(cfg.UIDs) {
+			uid = cfg.UIDs[i]
+		}
+		b.toks = append(b.toks, &Token{Slot: uint16(i), Secret: cfg.Tokens[i], UID: uid})
+	}
+	b.bySlot = make(map[uint16]*Token, len(b.toks))
+	for _, tk := range b.toks {
+		b.bySlot[tk.Slot] = tk
+	}
+	if cfg.Timeout > 0 {
+		b.stopAt = time.Now().Add(cfg.Timeout)
+	}
+
+	var backoff = time.Second
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !b.stopAt.IsZero() && time.Now().After(b.stopAt) {
+			return nil
+		}
+		b.log.Printf("connecting to %s (public=%v, since=%d)", cfg.Server, cfg.Public, b.board.Version)
+		err := b.runOnce(ctx)
+		if err == nil {
+			return nil
+		}
+		b.log.Printf("connection lost: %v (retry in %s)", err, backoff)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < 30*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func (b *Bot) runOnce(ctx context.Context) error {
+	wsURL, err := b.wsURL()
+	if err != nil {
+		return err
+	}
+	dialer := websocket.Dialer{
+		Proxy:            http.ProxyFromEnvironment,
+		HandshakeTimeout: 15 * time.Second,
+	}
+	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
+	defer conn.Close()
+	conn.SetReadLimit(16 << 20)
+
+	// A fresh connection: every binding is gone server-side.
+	for _, tk := range b.toks {
+		tk.Bound = false
+		tk.BindPending = false
+		tk.HasBrush = false
+		tk.Pending = 0
+	}
+	b.recs = b.recs[:0]
+
+	msgs := make(chan event, 64)
+	readErr := make(chan error, 1)
+	done := make(chan struct{})
+	defer close(done)
+	go b.readLoop(conn, msgs, readErr, done)
+
+	ticker := time.NewTicker(8 * time.Millisecond)
+	defer ticker.Stop()
+	lastStat := time.Now()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-readErr:
+			return err
+		case ev := <-msgs:
+			b.handle(ev)
+		case <-ticker.C:
+			if !b.stopAt.IsZero() && time.Now().After(b.stopAt) {
+				b.logStats()
+				return nil
+			}
+			if b.rules == nil {
+				continue
+			}
+			b.pump(conn)
+			if time.Since(lastStat) > 15*time.Second {
+				b.logStats()
+				lastStat = time.Now()
+			}
+		}
+	}
+}
+
+func (b *Bot) wsURL() (string, error) {
+	u, err := url.Parse(b.cfg.Server)
+	if err != nil {
+		return "", err
+	}
+	switch u.Scheme {
+	case "https", "wss":
+		u.Scheme = "wss"
+	default:
+		u.Scheme = "ws"
+	}
+	u.Path = "/ws"
+	q := url.Values{}
+	if b.cfg.Public {
+		q.Set("public", "1")
+	} else {
+		q.Set("public", "0")
+	}
+	if b.board.Version > 0 {
+		q.Set("since", fmt.Sprintf("%d", b.board.Version))
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func (b *Bot) readLoop(conn *websocket.Conn, msgs chan<- event, readErr chan<- error, done <-chan struct{}) {
+	for {
+		conn.SetReadDeadline(time.Now().Add(120 * time.Second))
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			if !strings.Contains(err.Error(), "use of closed network connection") {
+				select {
+				case readErr <- err:
+				default:
+				}
+			}
+			return
+		}
+		payload, err := Decompress(data)
+		if err != nil {
+			b.log.Printf("decompress: %v", err)
+			continue
+		}
+		ev, err := parseEvent(payload)
+		if err != nil {
+			b.log.Printf("parse: %v", err)
+			continue
+		}
+		if ev == nil {
+			continue
+		}
+		select {
+		case msgs <- *ev:
+		case <-done:
+			return
+		}
+	}
+}
+
+func parseEvent(p []byte) (*event, error) {
+	switch p[0] {
+	case MsgRules:
+		r, err := ParseRules(p)
+		return &event{kind: MsgRules, rules: r}, err
+	case MsgSnapshot:
+		s, err := ParseSnapshot(p)
+		return &event{kind: MsgSnapshot, snap: s}, err
+	case MsgPublic:
+		pub, err := ParsePublic(p)
+		return &event{kind: MsgPublic, pub: pub}, err
+	case MsgTick:
+		t, err := ParseTick(p)
+		return &event{kind: MsgTick, tick: t}, err
+	}
+	return nil, nil
+}
+
+func (b *Bot) handle(ev event) {
+	switch ev.kind {
+	case MsgRules:
+		b.rules = ev.rules
+		// ServerUs is stamped when the RULES frame is written. Without an
+		// upstream delay estimate this puts us slightly behind the server, which
+		// is safe; OK results refine it quickly (see onTick).
+		b.clockOff = int64(ev.rules.ServerUs) - time.Now().UnixMicro()
+		b.clocks = b.clocks[:0]
+		if b.board.W != ev.rules.W || b.board.H != ev.rules.H {
+			b.log.Printf("board size %dx%d from RULES does not match target %dx%d",
+				ev.rules.W, ev.rules.H, b.board.W, b.board.H)
+			return
+		}
+		if b.eng == nil {
+			b.eng = NewEngine(b.cfg.Target, b.board, b.toks, b.rules)
+			b.log.Printf("rules: %dx%d, cooldown %.3fs + %.3fs/px, sonar r=%d, tps=%d, delay=%dms",
+				ev.rules.W, ev.rules.H, float64(ev.rules.C0Us)/1e6,
+				float64(ev.rules.KUs)/1e6, ev.rules.R, ev.rules.TPS, ev.rules.PublicDelayMs)
+		}
+	case MsgSnapshot:
+		b.board.ApplySnapshot(ev.snap)
+		if b.cfg.Debug {
+			b.log.Printf("snapshot v%d", ev.snap.Version)
+		}
+	case MsgPublic:
+		if err := b.board.ApplyPublic(ev.pub); err != nil {
+			b.log.Printf("apply public: %v", err)
+		}
+	case MsgTick:
+		b.onTick(ev.tick)
+	}
+}
+
+func (b *Bot) onTick(t *Tick) {
+	var okRecs []record
+	for _, r := range t.Results {
+		if len(b.recs) == 0 {
+			b.log.Printf("tick %d: result without record", t.TickNo)
+			continue
+		}
+		rec := b.recs[0]
+		b.recs = b.recs[1:]
+		switch rec.kind {
+		case recBind:
+			rec.tk.BindPending = false
+			if r.Status == StatusOK {
+				rec.tk.Bound = true
+			} else {
+				rec.tk.Bound = false
+				rec.tk.NextBind = b.serverNow() + 5_000_000
+				b.log.Printf("bind slot %d uid %d failed: %s", rec.tk.Slot, rec.tk.UID, StatusName(r.Status))
+			}
+		case recPaint:
+			b.eng.OnResult(rec.tk, r.Status, r.Value, b.serverNow())
+			if b.cfg.Debug {
+				b.log.Printf("tick %d result slot %d: %s value %d", t.TickNo, rec.tk.Slot, StatusName(r.Status), r.Value)
+			}
+			switch r.Status {
+			case StatusOK:
+				// The server accepted this paint at this tick. Record it right
+				// away: sonar/public feedback arrives a round trip later, and
+				// without this optimistic update the scheduler would keep
+				// repainting pixels it already fixed.
+				b.board.applyObs(rec.idx, rec.color, t.TickNo)
+				okRecs = append(okRecs, rec)
+			case StatusCooling:
+				b.log.Printf("slot %d COOLING %.3fs", rec.tk.Slot, float64(r.Value)/1e6)
+			default:
+				b.log.Printf("paint slot %d rejected: %s", rec.tk.Slot, StatusName(r.Status))
+				if r.Status == StatusNoToken || r.Status == StatusBanned || r.Status == StatusBadToken {
+					rec.tk.Bound = false
+					rec.tk.NextBind = b.serverNow() + 5_000_000
+				}
+			}
+		}
+	}
+	for _, slot := range t.Lost {
+		if tk := b.bySlot[slot]; tk != nil {
+			tk.Bound = false
+			tk.HasBrush = false
+		}
+	}
+	for _, br := range t.Brushes {
+		tk := b.bySlot[br.Slot]
+		if tk == nil {
+			continue
+		}
+		tk.HasBrush = br.HasOne
+		tk.BrushIdx = br.Idx
+		tk.BrushT = br.T
+	}
+	// Calibrate the clock from accepted paints. brush.t is the server time at
+	// which the paint was committed, so brush.t - sendTime equals the true
+	// offset plus the upstream delay. Taking the minimum over recent samples
+	// keeps us just behind the server and avoids COOLING rejects.
+	for _, rec := range okRecs {
+		tk := rec.tk
+		if rec.sendUs == 0 || tk.BrushT == 0 || tk.BrushIdx != rec.idx {
+			continue
+		}
+		if len(b.clocks) == clockSamples {
+			copy(b.clocks, b.clocks[1:])
+			b.clocks = b.clocks[:clockSamples-1]
+		}
+		b.clocks = append(b.clocks, int64(tk.BrushT)-rec.sendUs)
+		min := b.clocks[0]
+		for _, c := range b.clocks[1:] {
+			if c < min {
+				min = c
+			}
+		}
+		b.clockOff = min - clockMarginUs
+	}
+	b.board.ApplySonar(t)
+	if b.cfg.Debug {
+		for _, s := range t.Sonars {
+			var center uint32
+			if n := len(s.Colors); n > 0 {
+				center = s.Colors[n/2]
+			}
+			b.log.Printf("tick %d sonar at %d: center colour %08x all %08x", t.TickNo, s.Center, center, s.Colors)
+		}
+		for _, br := range t.Brushes {
+			b.log.Printf("tick %d brush slot %d idx %d t %d", t.TickNo, br.Slot, br.Idx, br.T)
+		}
+	}
+}
+
+func (b *Bot) pump(conn *websocket.Conn) {
+	now := b.serverNow()
+	var binds []Bind
+	for _, tk := range b.toks {
+		if !tk.Bound && !tk.BindPending && now >= tk.NextBind {
+			binds = append(binds, Bind{Slot: tk.Slot, Token: tk.Secret})
+			tk.BindPending = true
+		}
+	}
+	paints := b.eng.Step(now)
+	if len(binds) == 0 && len(paints) == 0 {
+		return
+	}
+	msg := EncodeBatch(binds, paints)
+	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	sentAt := time.Now().UnixMicro()
+	if err := conn.WriteMessage(websocket.BinaryMessage, msg); err != nil {
+		b.log.Printf("write: %v", err)
+		return
+	}
+	for i := range binds {
+		b.recs = append(b.recs, record{kind: recBind, tk: b.bySlot[binds[i].Slot]})
+	}
+	for i := range paints {
+		if b.cfg.Debug {
+			b.log.Printf("paint slot %d idx %d colour %08x", paints[i].Slot, paints[i].Idx, paints[i].Color)
+		}
+		b.recs = append(b.recs, record{
+			kind:   recPaint,
+			tk:     b.bySlot[paints[i].Slot],
+			idx:    paints[i].Idx,
+			color:  paints[i].Color,
+			sendUs: sentAt,
+		})
+	}
+}
+
+func (b *Bot) serverNow() uint64 {
+	return uint64(time.Now().UnixMicro() + b.clockOff)
+}
+
+func (b *Bot) logStats() {
+	if b.eng == nil {
+		return
+	}
+	bound := 0
+	for _, tk := range b.toks {
+		if tk.Bound {
+			bound++
+		}
+	}
+	knownWrong, unknown := 0, 0
+	for pos := 0; pos < b.cfg.Target.Len(); pos++ {
+		idx := b.cfg.Target.Idx[pos]
+		c, ok := b.board.Belief(idx)
+		if !ok {
+			unknown++
+		} else if c != b.cfg.Target.Colors[pos] {
+			knownWrong++
+		}
+	}
+	b.log.Printf("stats: bound %d/%d, painted %d ok / %d rejected, public v%d, target %d px (wrong %d, unknown %d)",
+		bound, len(b.toks), b.eng.PaintsOK, b.eng.PaintsReject, b.board.Version,
+		b.cfg.Target.Len(), knownWrong, unknown)
+	if b.cfg.Debug && (knownWrong > 0 || unknown > 0) {
+		for pos := 0; pos < b.cfg.Target.Len(); pos++ {
+			idx := b.cfg.Target.Idx[pos]
+			c, ok := b.board.Belief(idx)
+			if ok && c == b.cfg.Target.Colors[pos] {
+				continue
+			}
+			b.log.Printf("  target idx=%d want=%08x got=%08x known=%v beltick=%d",
+				idx, b.cfg.Target.Colors[pos], c, ok, b.board.belTick[idx])
+		}
+	}
+}

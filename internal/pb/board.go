@@ -1,0 +1,253 @@
+package pb
+
+import (
+	"math/bits"
+	"sort"
+)
+
+// Board tracks the public picture plus the freshest observation of every pixel.
+//
+// Every observation carries the tick number it belongs to. A snapshot of version
+// V is the truth at tick V; a sonar delivered with TICK n is the truth at tick n.
+// Because tick numbers only grow, applying an observation only when its tick is
+// not older than the stored one deduplicates stale data from the delayed public
+// stream.
+type Board struct {
+	W, H    int
+	Version uint64 // last applied public version
+
+	pub []uint32
+	l1  []uint32
+	l2  []uint32
+
+	bel     []uint32
+	belTick []uint64
+	known   []bool
+}
+
+// NewBoard creates an empty board of the given size.
+func NewBoard(w, h int) *Board {
+	b := &Board{W: w, H: h}
+	n := w * h
+	b.pub = make([]uint32, n)
+	b.l1 = make([]uint32, n)
+	b.l2 = make([]uint32, n)
+	b.bel = make([]uint32, n)
+	b.belTick = make([]uint64, n)
+	b.known = make([]bool, n)
+	return b
+}
+
+// ApplySnapshot replaces the public picture and its history layers.
+func (b *Board) ApplySnapshot(s *Snapshot) {
+	if b.W != s.W || b.H != s.H {
+		*b = *NewBoard(s.W, s.H)
+	}
+	copy(b.pub, s.Colors)
+	if s.L1 != nil && s.L2 != nil {
+		copy(b.l1, s.L1)
+		copy(b.l2, s.L2)
+	} else {
+		for i := range b.l1 {
+			b.l1[i], b.l2[i] = 0, 0
+		}
+	}
+	for i, c := range s.Colors {
+		b.applyObs(uint32(i), c, s.Version)
+	}
+	b.Version = s.Version
+}
+
+// ApplyPublic applies one public increment.
+func (b *Board) ApplyPublic(pub *Public) error {
+	if b.W == 0 {
+		return nil
+	}
+	w, h := b.W, b.H
+	ds, db := 0, 0
+	colorAt := 0
+	for seg := range pub.SegTick {
+		tick := pub.From + uint64(pub.SegTick[seg])
+		var key uint32
+		for j := uint32(0); j < pub.SegN[seg]; j++ {
+			d := uint32(pub.DSmall[ds])
+			ds++
+			if d == 255 {
+				d = pub.DBig[db]
+				db++
+			}
+			key += d
+			var idx uint32
+			if pub.Order == 0 {
+				idx = key
+			} else {
+				idx = (key%uint32(h))*uint32(w) + key/uint32(h)
+			}
+			if int(idx) >= len(b.pub) {
+				colorAt++
+				continue
+			}
+			wv := pub.Colors[colorAt]
+			colorAt++
+			old := b.pub[idx]
+			var nw uint32
+			switch wv {
+			case 0:
+				nw = b.l1[idx]
+			case 1:
+				nw = b.l2[idx]
+			case 2:
+				nw = old
+			default:
+				nw = wv
+			}
+			if nw == old {
+				b.applyObs(idx, nw, tick)
+				continue
+			}
+			b.l2[idx] = revisit(b.l1[idx], b.l2[idx], old, nw)
+			b.l1[idx] = old
+			b.pub[idx] = nw
+			b.applyObs(idx, nw, tick)
+		}
+	}
+	b.Version = pub.To
+	return nil
+}
+
+func revisit(l1v, l2v, old, nw uint32) uint32 {
+	if l1v != old && l1v != nw {
+		return l1v
+	}
+	if l2v != old && l2v != nw {
+		return l2v
+	}
+	return nw
+}
+
+// ApplySonar records the sonar cells of one TICK.
+func (b *Board) ApplySonar(t *Tick) {
+	if b.W == 0 {
+		return
+	}
+	off := DiamondOffsets(t.R)
+	for _, s := range t.Sonars {
+		cx, cy := int(s.Center)%b.W, int(s.Center)/b.W
+		for j, d := range off {
+			if j >= len(s.Colors) {
+				break
+			}
+			x, y := cx+d[1], cy+d[0]
+			if x < 0 || y < 0 || x >= b.W || y >= b.H {
+				continue
+			}
+			col := s.Colors[j]
+			if col == 0 {
+				continue
+			}
+			b.applyObs(uint32(y*b.W+x), col, t.TickNo)
+		}
+	}
+}
+
+func (b *Board) applyObs(idx uint32, color uint32, tick uint64) {
+	i := int(idx)
+	if i < 0 || i >= len(b.bel) {
+		return
+	}
+	if tick < b.belTick[i] {
+		return
+	}
+	b.bel[i] = color
+	b.belTick[i] = tick
+	b.known[i] = true
+}
+
+// Belief returns the freshest known colour of a pixel.
+func (b *Board) Belief(idx uint32) (uint32, bool) {
+	i := int(idx)
+	if i < 0 || i >= len(b.known) || !b.known[i] {
+		return 0, false
+	}
+	return b.bel[i], true
+}
+
+// Target is the picture we want to draw, in Hilbert-curve order.
+type Target struct {
+	W, H   int
+	Idx    []uint32 // pixel index, sorted along the Hilbert curve
+	Colors []uint32 // desired colour, parallel to Idx
+	Pos    []int32  // pixel index -> position in Idx, or -1
+}
+
+// Len returns the number of target pixels.
+func (t *Target) Len() int { return len(t.Idx) }
+
+// BuildTarget collects every pixel accepted by keep and sorts them along a
+// Hilbert curve so that consecutive entries are spatially close.
+func BuildTarget(w, h int, keep func(x, y int) (uint32, bool)) *Target {
+	t := &Target{W: w, H: h, Pos: make([]int32, w*h)}
+	for i := range t.Pos {
+		t.Pos[i] = -1
+	}
+	type entry struct {
+		d   uint32
+		idx uint32
+		col uint32
+	}
+	items := make([]entry, 0, w*h/4)
+	n := uint32(1)
+	for n < uint32(maxInt(w, h)) {
+		n <<= 1
+	}
+	pow := bits.Len32(n - 1)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			col, ok := keep(x, y)
+			if !ok {
+				continue
+			}
+			items = append(items, entry{hilbertXY(uint32(x), uint32(y), pow), uint32(y*w + x), col})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].d < items[j].d })
+	t.Idx = make([]uint32, len(items))
+	t.Colors = make([]uint32, len(items))
+	for i, e := range items {
+		t.Idx[i] = e.idx
+		t.Colors[i] = e.col
+		t.Pos[e.idx] = int32(i)
+	}
+	return t
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// hilbertXY maps (x, y) on a 2^pow square to a Hilbert curve distance.
+func hilbertXY(x, y uint32, pow int) uint32 {
+	n := uint32(1) << pow
+	var d uint32
+	for s := n / 2; s > 0; s >>= 1 {
+		var rx, ry uint32
+		if x&s > 0 {
+			rx = 1
+		}
+		if y&s > 0 {
+			ry = 1
+		}
+		d += s * s * ((3 * rx) ^ ry)
+		if ry == 0 {
+			if rx == 1 {
+				x = n - 1 - x
+				y = n - 1 - y
+			}
+			x, y = y, x
+		}
+	}
+	return d
+}
