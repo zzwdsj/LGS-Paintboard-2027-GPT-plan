@@ -1,0 +1,97 @@
+package pb
+
+import "testing"
+
+func TestSnapshotHeatIgnoresOwnPalette(t *testing.T) {
+	const w, h = 4, 4
+	white := RGBA(255, 255, 255)
+	red := RGBA(255, 0, 0)
+	b := NewBoard(w, h)
+	b.SetIgnoreColors([]uint32{white})
+	colors := make([]uint32, w*h)
+	colors[0] = red
+	colors[1] = white
+	b.ApplySnapshot(&Snapshot{W: w, H: h, Version: 1, Colors: colors})
+	if heat, _, _ := b.RegionScore(0, 0, 2, 2); heat != 1 {
+		t.Fatalf("heat = %d, want 1 (only the foreign colour counts)", heat)
+	}
+}
+
+func TestBestPlacementPrefersQuietArea(t *testing.T) {
+	const w, h = 40, 40
+	b := NewBoard(w, h)
+	// Make the top-left tile hot with foreign changes.
+	colors := make([]uint32, w*h)
+	for y := 0; y < heatTile; y++ {
+		for x := 0; x < heatTile; x++ {
+			colors[y*w+x] = RGBA(1, 2, 3)
+		}
+	}
+	b.ApplySnapshot(&Snapshot{W: w, H: h, Version: 1, Colors: colors})
+	p := BestPlacement(b, PlacementOptions{
+		BoardW: w, BoardH: h, ImgW: 10, ImgH: 10,
+		Step: 10, Margin: 0, CurrentX: 0, CurrentY: 0,
+	})
+	if p.X < 20 || p.Y < 20 {
+		t.Fatalf("picked hot area (%d,%d)", p.X, p.Y)
+	}
+	if heat, _, _ := b.RegionScore(p.X, p.Y, 10, 10); heat != 0 {
+		t.Fatalf("picked placement has heat %d", heat)
+	}
+}
+
+func TestEngineSetTargetRestartsForeground(t *testing.T) {
+	const w, h = 4, 4
+	fg, bg := RGBA(1, 2, 3), RGBA(4, 5, 6)
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fg, true },
+		func(x, y int) (uint32, bool) { return bg, true },
+	)
+	b := NewBoard(w, h)
+	for i := uint32(0); i < w*h; i++ {
+		b.applyObs(i, fg, 100)
+	}
+	eng := NewEngine(tgt, b, []*Token{{Slot: 0, Bound: true}}, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	if eng.Phase() != 0 {
+		t.Fatalf("phase = %d, want 0", eng.Phase())
+	}
+	// The foreground is already correct, so one Step switches to background.
+	eng.Step(5000)
+	if eng.Phase() != 1 {
+		t.Fatalf("phase = %d, want 1 after clean foreground", eng.Phase())
+	}
+	eng.SetTarget(tgt)
+	if eng.Phase() != 0 {
+		t.Fatalf("phase = %d, want 0 after SetTarget", eng.Phase())
+	}
+}
+
+func TestObserveSonarCountsOverwrites(t *testing.T) {
+	const w, h = 4, 4
+	white := RGBA(255, 255, 255)
+	tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) { return white, true })
+	b := NewBoard(w, h)
+	// Pixel 5 was painted by us and is believed correct.
+	b.applyObs(5, white, 100)
+	eng := NewEngine(tgt, b, []*Token{{Slot: 0, Bound: true}}, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	tick := &Tick{R: 0, TickNo: 101, Sonars: []Sonar{{Center: 5, Colors: []uint32{RGBA(9, 9, 9)}}}}
+	eng.ObserveSonar(tick)
+	if _, bad, ok := b.RegionScore(0, 0, w, h); bad != 1 || ok != 0 {
+		t.Fatalf("bad=%d ok=%d, want 1/0", bad, ok)
+	}
+	// A sonar that still shows our colour is a confirmation.
+	tick = &Tick{R: 0, TickNo: 102, Sonars: []Sonar{{Center: 5, Colors: []uint32{white}}}}
+	eng.ObserveSonar(tick)
+	if _, bad, ok := b.RegionScore(0, 0, w, h); bad != 1 || ok != 1 {
+		t.Fatalf("bad=%d ok=%d, want 1/1", bad, ok)
+	}
+}
+
+func TestForegroundBounds(t *testing.T) {
+	const w, h = 10, 10
+	tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) { return 1, x >= 2 && x < 5 && y >= 3 && y < 7 })
+	x0, y0, x1, y1, ok := tgt.ForegroundBounds()
+	if !ok || x0 != 2 || y0 != 3 || x1 != 5 || y1 != 7 {
+		t.Fatalf("bounds = %d,%d,%d,%d ok=%v", x0, y0, x1, y1, ok)
+	}
+}

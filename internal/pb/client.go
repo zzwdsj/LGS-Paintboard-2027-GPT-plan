@@ -57,6 +57,15 @@ type Config struct {
 	OnBind  func(BindEvent)
 	OnPaint func(PaintEvent)
 	OnStats func(Stats)
+
+	// Rebuild rebuilds the target at a new top-left offset. When set together
+	// with MoveEvery, the bot automatically relocates the picture when the
+	// current area keeps being overwritten.
+	Rebuild      func(x, y int) (*Target, error)
+	MoveEvery    time.Duration // 0 disables automatic relocation
+	MoveBadRatio float64       // overwrite ratio that triggers a move
+	MoveStep     int           // placement search grid step in pixels
+	MoveMargin   int           // placement margin from the board edge
 }
 
 // Bot keeps one WebSocket connection alive and paints the target picture.
@@ -75,6 +84,10 @@ type Bot struct {
 	clockOff int64   // server UNIX microseconds minus local UNIX microseconds
 	clocks   []int64 // recent (brush.t - local send time) samples
 	stopAt   time.Time
+
+	tgt        *Target
+	nextMove   time.Time
+	initialPos bool // the first canvas snapshot still has to pick a position
 }
 
 const (
@@ -83,6 +96,10 @@ const (
 	// clockMarginUs keeps the estimate slightly behind the server so that a
 	// jittery upstream does not turn paints into COOLING rejects.
 	clockMarginUs = 100_000
+
+	// moveMinSamples is the amount of live sonar evidence needed before a
+	// region can be judged contested.
+	moveMinSamples = 60
 )
 
 type recordKind uint8
@@ -118,7 +135,23 @@ func New(cfg Config) *Bot {
 	if cfg.Logger == nil {
 		cfg.Logger = log.Default()
 	}
-	b := &Bot{cfg: cfg, log: cfg.Logger, board: NewBoard(cfg.Target.W, cfg.Target.H)}
+	b := &Bot{cfg: cfg, log: cfg.Logger, board: NewBoard(cfg.Target.W, cfg.Target.H), tgt: cfg.Target}
+	// Ignore every colour our own target paints (the logo has many
+	// anti-aliased shades), so our own brush strokes never look like foreign
+	// churn in the heat map.
+	b.board.SetIgnoreColors(cfg.Target.Palette(4096))
+	if cfg.MoveStep <= 0 {
+		b.cfg.MoveStep = 20
+	}
+	if cfg.MoveMargin <= 0 {
+		b.cfg.MoveMargin = 8
+	}
+	if cfg.MoveBadRatio <= 0 {
+		b.cfg.MoveBadRatio = 0.35
+	}
+	if cfg.Rebuild != nil && cfg.MoveEvery > 0 {
+		b.initialPos = true
+	}
 	for i := range cfg.Tokens {
 		uid := uint32(0)
 		if i < len(cfg.UIDs) {
@@ -258,6 +291,7 @@ func (b *Bot) runOnce(ctx context.Context) error {
 			if b.rules == nil {
 				continue
 			}
+			b.maybeRelocate(false)
 			b.pump(conn)
 			if time.Since(lastStat) > 15*time.Second {
 				b.logStats()
@@ -363,11 +397,13 @@ func (b *Bot) handle(ev event) {
 			b.eng.Repartition()
 		}
 		b.mu.Unlock()
+		b.maybeRelocate(true)
 		b.log.Printf("rules: %dx%d, cooldown %.3fs + %.3fs/px, sonar r=%d, tps=%d, delay=%dms",
 			ev.rules.W, ev.rules.H, float64(ev.rules.C0Us)/1e6,
 			float64(ev.rules.KUs)/1e6, ev.rules.R, ev.rules.TPS, ev.rules.PublicDelayMs)
 	case MsgSnapshot:
 		b.board.ApplySnapshot(ev.snap)
+		b.maybeRelocate(true)
 		if b.cfg.Debug {
 			b.log.Printf("snapshot v%d", ev.snap.Version)
 		}
@@ -478,6 +514,9 @@ func (b *Bot) onTick(t *Tick) {
 		}
 		b.clockOff = min - clockMarginUs
 	}
+	if b.eng != nil {
+		b.eng.ObserveSonar(t)
+	}
 	b.board.ApplySonar(t)
 	if b.cfg.Debug {
 		for _, s := range t.Sonars {
@@ -491,6 +530,98 @@ func (b *Bot) onTick(t *Tick) {
 			b.log.Printf("tick %d brush slot %d idx %d t %d", t.TickNo, br.Slot, br.Idx, br.T)
 		}
 	}
+}
+
+// maybeRelocate moves the picture to a quieter spot. The score combines the
+// directly fetched canvas (snapshot diffs plus public changes) with live
+// overwrite evidence reported by the tokens' sonar. The first call picks the
+// initial position from the canvas alone.
+func (b *Bot) maybeRelocate(initial bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cfg.Rebuild == nil || b.cfg.MoveEvery <= 0 || b.tgt == nil || b.eng == nil {
+		return
+	}
+	if initial {
+		if !b.initialPos || b.board.Version == 0 {
+			return
+		}
+	} else {
+		if b.initialPos {
+			return
+		}
+		now := time.Now()
+		if now.Before(b.nextMove) {
+			return
+		}
+		b.nextMove = now.Add(b.cfg.MoveEvery)
+		b.board.DecayHeat()
+		if b.eng.Phase() != 0 {
+			return // background covers the whole board; moving is pointless
+		}
+	}
+	x0, y0, x1, y1, ok := b.tgt.ForegroundBounds()
+	if !ok {
+		return
+	}
+	iw, ih := x1-x0, y1-y0
+	p := BestPlacement(b.board, PlacementOptions{
+		BoardW:       b.board.W,
+		BoardH:       b.board.H,
+		ImgW:         iw,
+		ImgH:         ih,
+		Step:         b.cfg.MoveStep,
+		Margin:       b.cfg.MoveMargin,
+		CurrentX:     x0,
+		CurrentY:     y0,
+		AvoidCurrent: !initial,
+	})
+	if !initial {
+		// Combine both signals: the direct canvas heat map and the live
+		// token sonar survey. Either sustained overwrites of our pixels or a
+		// clearly hotter area than the best alternative justifies a move.
+		curHeat, bad, good := b.board.RegionScore(x0, y0, iw, ih)
+		newHeat, _, _ := b.board.RegionScore(p.X, p.Y, iw, ih)
+		overwrite := 0.0
+		if bad+good > 0 {
+			overwrite = float64(bad) / float64(bad+good)
+		}
+		contested := bad+good >= moveMinSamples && overwrite > b.cfg.MoveBadRatio
+		crowded := curHeat > 8000 && curHeat > newHeat*2+800
+		b.log.Printf("survey: logo (%d,%d) %dx%d heat %d->%d, overwrite %.2f (%d/%d), contested=%v crowded=%v",
+			x0, y0, iw, ih, curHeat, newHeat, overwrite, bad, bad+good, contested, crowded)
+		if !contested && !crowded {
+			return
+		}
+	}
+	if p.X == x0 && p.Y == y0 {
+		b.initialPos = false
+		b.nextMove = time.Now().Add(b.cfg.MoveEvery)
+		return
+	}
+	tgt, err := b.cfg.Rebuild(p.X, p.Y)
+	if err != nil {
+		b.log.Printf("place: rebuild at (%d,%d): %v", p.X, p.Y, err)
+		return
+	}
+	if tgt.W != b.board.W || tgt.H != b.board.H {
+		b.log.Printf("place: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
+		return
+	}
+	if initial {
+		heat, _, _ := b.board.RegionScore(x0, y0, iw, ih)
+		b.log.Printf("placement: logo (%d,%d) -> (%d,%d), old heat %d", x0, y0, p.X, p.Y, heat)
+	} else {
+		_, bad, good := b.board.RegionScore(x0, y0, iw, ih)
+		heat, _, _ := b.board.RegionScore(p.X, p.Y, iw, ih)
+		b.log.Printf("relocate: logo (%d,%d) -> (%d,%d), overwrite %.2f (%d/%d), new heat %d",
+			x0, y0, p.X, p.Y, float64(bad)/float64(bad+good), bad, bad+good, heat)
+	}
+	b.tgt = tgt
+	b.eng.SetTarget(tgt)
+	b.board.ResetLive()
+	b.initialPos = false
+	b.nextMove = time.Now().Add(b.cfg.MoveEvery)
 }
 
 func (b *Bot) pump(conn *websocket.Conn) {
@@ -548,15 +679,18 @@ func (b *Bot) logStats() {
 		}
 	}
 	total := len(b.toks)
+	tgt := b.tgt
 	b.mu.Unlock()
 	knownWrong, unknown := 0, 0
-	for pos := 0; pos < b.cfg.Target.Len(); pos++ {
-		idx := b.cfg.Target.Idx[pos]
-		c, ok := b.board.Belief(idx)
-		if !ok {
-			unknown++
-		} else if c != b.cfg.Target.Colors[pos] {
-			knownWrong++
+	if tgt != nil {
+		for pos := 0; pos < tgt.Len(); pos++ {
+			idx := tgt.Idx[pos]
+			c, ok := b.board.Belief(idx)
+			if !ok {
+				unknown++
+			} else if c != tgt.Colors[pos] {
+				knownWrong++
+			}
 		}
 	}
 	b.log.Printf("stats: bound %d/%d, painted %d ok / %d rejected, public v%d, target %d px (wrong %d, unknown %d)",

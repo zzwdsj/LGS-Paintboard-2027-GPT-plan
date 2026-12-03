@@ -12,6 +12,10 @@ import (
 // Because tick numbers only grow, applying an observation only when its tick is
 // not older than the stored one deduplicates stale data from the delayed public
 // stream.
+// heatTile is the side of one heat-map cell. Heat is aggregated per tile so a
+// single noisy pixel cannot dominate a placement decision.
+const heatTile = 20
+
 type Board struct {
 	W, H    int
 	Version uint64 // last applied public version
@@ -23,6 +27,15 @@ type Board struct {
 	bel     []uint32
 	belTick []uint64
 	known   []bool
+
+	// heat counts canvas changes that are not ours: public increments and
+	// snapshot diffs whose new colour is outside our target palette.
+	heat    []uint32
+	heatW   int
+	heatH   int
+	ignore  map[uint32]bool
+	liveBad []uint32 // sonar saw a previously-correct pixel overwritten
+	liveOK  []uint32 // sonar confirmed a previously-correct pixel
 }
 
 // NewBoard creates an empty board of the given size.
@@ -35,13 +48,111 @@ func NewBoard(w, h int) *Board {
 	b.bel = make([]uint32, n)
 	b.belTick = make([]uint64, n)
 	b.known = make([]bool, n)
+	b.heatW = (w + heatTile - 1) / heatTile
+	b.heatH = (h + heatTile - 1) / heatTile
+	b.heat = make([]uint32, b.heatW*b.heatH)
+	b.liveBad = make([]uint32, b.heatW*b.heatH)
+	b.liveOK = make([]uint32, b.heatW*b.heatH)
 	return b
+}
+
+// SetIgnoreColors marks colours produced by our own target. Changes to those
+// colours do not raise the canvas heat, so our own painting never makes a
+// region look contested.
+func (b *Board) SetIgnoreColors(cols []uint32) {
+	m := make(map[uint32]bool, len(cols))
+	for _, c := range cols {
+		m[c] = true
+	}
+	b.ignore = m
+}
+
+func (b *Board) heatIdx(idx uint32) int {
+	x, y := int(idx)%b.W, int(idx)/b.W
+	return (y/heatTile)*b.heatW + x/heatTile
+}
+
+// bumpHeat records one foreign canvas change at idx.
+func (b *Board) bumpHeat(idx uint32, col uint32) {
+	if len(b.heat) == 0 || b.ignore[col] {
+		return
+	}
+	b.heat[b.heatIdx(idx)]++
+}
+
+// noteLive records one sonar observation of a pixel that we believed correct.
+func (b *Board) noteLive(idx uint32, ok bool) {
+	if len(b.liveBad) == 0 {
+		return
+	}
+	i := b.heatIdx(idx)
+	if ok {
+		b.liveOK[i]++
+	} else {
+		b.liveBad[i]++
+	}
+}
+
+// RegionScore sums canvas heat, token-observed overwrites and confirmations
+// over a rectangle. heat is the "directly fetched canvas" signal; bad and ok
+// come from live token sonar surveys.
+func (b *Board) RegionScore(x, y, w, h int) (heat, bad, ok uint64) {
+	if w <= 0 || h <= 0 || b.heatW == 0 {
+		return 0, 0, 0
+	}
+	tx0, tx1 := x/heatTile, (x+w-1)/heatTile
+	ty0, ty1 := y/heatTile, (y+h-1)/heatTile
+	if tx0 < 0 {
+		tx0 = 0
+	}
+	if ty0 < 0 {
+		ty0 = 0
+	}
+	if tx1 >= b.heatW {
+		tx1 = b.heatW - 1
+	}
+	if ty1 >= b.heatH {
+		ty1 = b.heatH - 1
+	}
+	for ty := ty0; ty <= ty1; ty++ {
+		for tx := tx0; tx <= tx1; tx++ {
+			i := ty*b.heatW + tx
+			heat += uint64(b.heat[i])
+			bad += uint64(b.liveBad[i])
+			ok += uint64(b.liveOK[i])
+		}
+	}
+	return heat, bad, ok
+}
+
+// DecayHeat ages the canvas heat map so placement follows recent churn.
+func (b *Board) DecayHeat() {
+	for i := range b.heat {
+		b.heat[i] /= 2
+	}
+}
+
+// ResetLive clears the token survey counters after a relocation.
+func (b *Board) ResetLive() {
+	for i := range b.liveBad {
+		b.liveBad[i], b.liveOK[i] = 0, 0
+	}
 }
 
 // ApplySnapshot replaces the public picture and its history layers.
 func (b *Board) ApplySnapshot(s *Snapshot) {
 	if b.W != s.W || b.H != s.H {
+		ignore := b.ignore
 		*b = *NewBoard(s.W, s.H)
+		b.ignore = ignore
+	}
+	// A reconnect snapshot is the only direct look at the canvas. Diff it
+	// against what we already know to seed the heat map with occupied or
+	// churning areas.
+	for i, c := range s.Colors {
+		if b.pub[i] != c {
+			b.bumpHeat(uint32(i), c)
+		}
 	}
 	copy(b.pub, s.Colors)
 	if s.L1 != nil && s.L2 != nil {
@@ -108,6 +219,7 @@ func (b *Board) ApplyPublic(pub *Public) error {
 			b.l2[idx] = revisit(b.l1[idx], b.l2[idx], old, nw)
 			b.l1[idx] = old
 			b.pub[idx] = nw
+			b.bumpHeat(idx, nw)
 			b.applyObs(idx, nw, tick)
 		}
 	}
@@ -183,6 +295,56 @@ type Target struct {
 
 // Len returns the number of target pixels.
 func (t *Target) Len() int { return len(t.Idx) }
+
+// Palette returns the distinct colours used by the target, capped at max.
+func (t *Target) Palette(max int) []uint32 {
+	seen := make(map[uint32]bool, max)
+	out := make([]uint32, 0, max)
+	for _, c := range t.Colors {
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+		if len(out) >= max {
+			break
+		}
+	}
+	return out
+}
+
+// ForegroundBounds returns the bounding box of the foreground layer with an
+// exclusive right/bottom edge.
+func (t *Target) ForegroundBounds() (x0, y0, x1, y1 int, ok bool) {
+	end := t.PhaseEnd
+	if end <= 0 || end > len(t.Idx) {
+		end = len(t.Idx)
+	}
+	if end == 0 {
+		return 0, 0, 0, 0, false
+	}
+	x0, y0 = t.W, t.H
+	x1, y1 = -1, -1
+	for _, idx := range t.Idx[:end] {
+		x, y := int(idx)%t.W, int(idx)/t.W
+		if x < x0 {
+			x0 = x
+		}
+		if y < y0 {
+			y0 = y
+		}
+		if x > x1 {
+			x1 = x
+		}
+		if y > y1 {
+			y1 = y
+		}
+	}
+	if x1 < x0 || y1 < y0 {
+		return 0, 0, 0, 0, false
+	}
+	return x0, y0, x1 + 1, y1 + 1, true
+}
 
 type targetEntry struct {
 	d   uint32

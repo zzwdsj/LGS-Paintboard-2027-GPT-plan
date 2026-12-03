@@ -292,6 +292,16 @@ func EnvBool(k string, def bool) bool {
 	return def
 }
 
+// EnvFloat is Env for floats.
+func EnvFloat(k string, def float64) float64 {
+	if v := os.Getenv(k); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	}
+	return def
+}
+
 // EnvDuration is Env for durations.
 func EnvDuration(k string, def time.Duration) time.Duration {
 	if v := os.Getenv(k); v != "" {

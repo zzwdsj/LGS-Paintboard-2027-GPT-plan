@@ -59,6 +59,57 @@ func (e *Engine) Repartition() {
 	}
 }
 
+// SetTarget swaps in a target placed at a new offset and restarts from the
+// foreground phase.
+func (e *Engine) SetTarget(t *Target) {
+	e.T = t
+	e.phase = 0
+	e.pendingUntil = make([]uint64, t.W*t.H)
+	e.Repartition()
+}
+
+// Phase reports 0 while the foreground is being painted, 1 for the background.
+func (e *Engine) Phase() int { return e.phase }
+
+// ObserveSonar feeds live token observations into the board before they are
+// applied. A pixel we believed correct that the sonar now reports as a
+// different colour has been overwritten by somebody else; that is the token
+// "field survey" signal used for placement decisions.
+func (e *Engine) ObserveSonar(t *Tick) {
+	if e.T == nil || e.B == nil || e.activeEnd() == 0 {
+		return
+	}
+	end := e.activeEnd()
+	off := DiamondOffsets(t.R)
+	for _, s := range t.Sonars {
+		cx, cy := int(s.Center)%e.T.W, int(s.Center)/e.T.W
+		for j, d := range off {
+			if j >= len(s.Colors) {
+				break
+			}
+			x, y := cx+d[1], cy+d[0]
+			if x < 0 || y < 0 || x >= e.T.W || y >= e.T.H {
+				continue
+			}
+			idx := uint32(y*e.T.W + x)
+			pos := int(e.T.Pos[idx])
+			if pos < 0 || pos >= end {
+				continue
+			}
+			col := s.Colors[j]
+			if col == 0 {
+				continue
+			}
+			want := e.T.Colors[pos]
+			cur, known := e.B.Belief(idx)
+			if !known || cur != want {
+				continue // never painted by us, so not an overwrite
+			}
+			e.B.noteLive(idx, col == want)
+		}
+	}
+}
+
 // activeEnd is the exclusive end of the phase currently being painted.
 func (e *Engine) activeEnd() int {
 	if e.phase == 0 && e.T.PhaseEnd > 0 {
