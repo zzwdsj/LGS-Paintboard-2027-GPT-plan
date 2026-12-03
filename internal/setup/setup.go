@@ -155,8 +155,11 @@ func ResolveTokens(server, uidsRaw, tokensRaw string, meta *Meta) ([][16]byte, [
 
 // BuildTarget builds the target picture either from a solid rectangle or an
 // image file scaled by an integer factor. bgRaw optionally paints the rest of
-// the board as a background layer after the main target is complete.
-func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, yOff int) (*pb.Target, error) {
+// the board as a background layer after the main target is complete. halo is
+// the width in cells of a black ring painted around the image: cells just
+// outside the pattern that share its colour would otherwise merge with it on a
+// same-coloured canvas.
+func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, yOff, halo int) (*pb.Target, error) {
 	var bgCol uint32
 	hasBG := false
 	switch strings.ToLower(strings.TrimSpace(bgRaw)) {
@@ -247,12 +250,56 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, y
 			}
 		}
 	}
+	addHalo(grid, mask, w, h, halo, pb.RGBA(0, 0, 0))
 	t := withBackground(func(px, py int) (uint32, bool) {
 		i := py*w + px
 		return grid[i], mask[i]
 	})
 	t.SrcW, t.SrcH, t.OffX, t.OffY = b.Dx(), b.Dy(), xOff, yOff
 	return t, nil
+}
+
+// addHalo paints a black ring halo cells wide around every opaque pixel. The
+// board starts out white and the logo is white too, so cells that touch the
+// pattern share its colour; covering them in black keeps the silhouette crisp
+// instead of letting it bleed into the canvas.
+func addHalo(grid []uint32, mask []bool, w, h, halo int, col uint32) {
+	if halo <= 0 {
+		return
+	}
+	ring := make([]int, 0, 1024)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			i := y*w + x
+			if mask[i] {
+				continue
+			}
+			found := false
+			for dy := -halo; dy <= halo && !found; dy++ {
+				ny := y + dy
+				if ny < 0 || ny >= h {
+					continue
+				}
+				for dx := -halo; dx <= halo; dx++ {
+					nx := x + dx
+					if nx < 0 || nx >= w {
+						continue
+					}
+					if mask[ny*w+nx] {
+						found = true
+						break
+					}
+				}
+			}
+			if found {
+				ring = append(ring, i)
+			}
+		}
+	}
+	for _, i := range ring {
+		grid[i] = col
+		mask[i] = true
+	}
 }
 
 // ParseColor converts "#rrggbb" to a protocol colour.

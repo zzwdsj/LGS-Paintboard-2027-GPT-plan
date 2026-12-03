@@ -335,21 +335,16 @@ func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
 	return bestPos, true
 }
 
-// needsPixel reports whether pos still needs a stroke. A foreground pixel that
-// already shows the right colour only counts when we actually painted it: a
-// white logo on a white canvas must still be drawn, otherwise the picture's
-// outline would drown in the background.
+// needsPixel reports whether pos still needs a stroke. A pixel that already
+// shows the wanted colour is considered done even on the foreground layer: on
+// a white canvas the white pattern is already visible, so repainting it only
+// wastes tokens. The black halo built around the pattern is what keeps that
+// canvas-provided pattern from bleeding into the background.
 func (e *Engine) needsPixel(pos int) bool {
 	idx := e.T.Idx[pos]
 	want := e.T.Colors[pos]
 	c, known := e.B.Belief(idx)
-	if !known || c != want {
-		return true
-	}
-	if e.layered() && pos < e.T.PhaseEnd && !e.attempted[pos] {
-		return true
-	}
-	return false
+	return !known || c != want
 }
 
 // OnResult updates counters, pending bookkeeping and the record of foreground

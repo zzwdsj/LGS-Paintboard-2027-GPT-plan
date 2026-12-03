@@ -1,9 +1,13 @@
 package setup
 
-import "testing"
+import (
+	"testing"
+
+	"paintboard/internal/pb"
+)
 
 func TestBuildTargetBackgroundLayer(t *testing.T) {
-	tgt, err := BuildTarget(4, 4, "", "0,0,2,2", "#010203", "#0e90d2", 1, -1, -1)
+	tgt, err := BuildTarget(4, 4, "", "0,0,2,2", "#010203", "#0e90d2", 1, -1, -1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,12 +27,41 @@ func TestBuildTargetBackgroundLayer(t *testing.T) {
 
 func TestBuildTargetBackgroundDisabled(t *testing.T) {
 	for _, raw := range []string{"", "none", "off"} {
-		tgt, err := BuildTarget(4, 4, "", "0,0,2,2", "#010203", raw, 1, -1, -1)
+		tgt, err := BuildTarget(4, 4, "", "0,0,2,2", "#010203", raw, 1, -1, -1, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if tgt.Len() != 4 || tgt.PhaseEnd != 0 {
 			t.Fatalf("%q: len=%d phaseEnd=%d", raw, tgt.Len(), tgt.PhaseEnd)
 		}
+	}
+}
+
+func TestAddHaloRingsPattern(t *testing.T) {
+	const w, h = 7, 7
+	grid := make([]uint32, w*h)
+	mask := make([]bool, w*h)
+	white := pb.RGBA(255, 255, 255)
+	mask[3*w+3] = true
+	grid[3*w+3] = white
+	black := pb.RGBA(0, 0, 0)
+	addHalo(grid, mask, w, h, 1, black)
+	for y := 2; y <= 4; y++ {
+		for x := 2; x <= 4; x++ {
+			i := y*w + x
+			if !mask[i] {
+				t.Fatalf("(%d,%d) not filled by halo", x, y)
+			}
+			if x == 3 && y == 3 {
+				if grid[i] != white {
+					t.Fatalf("pattern pixel recoloured %x", grid[i])
+				}
+			} else if grid[i] != black {
+				t.Fatalf("halo pixel (%d,%d) colour %x", x, y, grid[i])
+			}
+		}
+	}
+	if mask[1*w+1] {
+		t.Fatal("halo is wider than requested")
 	}
 }

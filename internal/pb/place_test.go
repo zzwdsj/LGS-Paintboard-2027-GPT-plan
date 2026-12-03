@@ -49,26 +49,26 @@ func TestEngineSetTargetRestartsForeground(t *testing.T) {
 	)
 	b := NewBoard(w, h)
 	for i := uint32(0); i < w*h; i++ {
-		b.applyObs(i, fg, 100)
+		b.applyObs(i, bg, 100)
 	}
 	eng := NewEngine(tgt, b, []*Token{{Slot: 0, Bound: true}}, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
 	if eng.Phase() != 0 {
 		t.Fatalf("phase = %d, want 0", eng.Phase())
 	}
-	// Matching the canvas is not enough: the logo has to be painted by us, so
-	// the background has not started yet.
-	eng.Step(5000)
-	if eng.Phase() != 0 {
-		t.Fatalf("phase = %d, want 0 until the logo is actually painted", eng.Phase())
-	}
 	for pos := 0; pos < tgt.PhaseEnd; pos++ {
-		eng.attempted[pos] = true
+		b.applyObs(tgt.Idx[pos], fg, 200)
 	}
-	eng.Step(5000)
 	if eng.Phase() != 1 {
 		t.Fatalf("phase = %d, want 1 after the logo is painted", eng.Phase())
 	}
-	eng.SetTarget(tgt)
+	// A new target whose logo colour no longer matches the canvas sends the
+	// engine back to the foreground layer.
+	newFg := RGBA(7, 8, 9)
+	fresh := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return newFg, true },
+		func(x, y int) (uint32, bool) { return bg, true },
+	)
+	eng.SetTarget(fresh)
 	if eng.Phase() != 0 {
 		t.Fatalf("phase = %d, want 0 after SetTarget", eng.Phase())
 	}

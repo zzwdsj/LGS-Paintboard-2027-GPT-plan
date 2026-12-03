@@ -150,7 +150,7 @@ func TestLayeredTargetPaintsForegroundFirst(t *testing.T) {
 	}
 }
 
-func TestLayeredTargetPaintsSameColoredForeground(t *testing.T) {
+func TestLayeredTargetTreatsMatchingCanvasAsPainted(t *testing.T) {
 	const w, h = 4, 4
 	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
 	tgt := BuildLayeredTarget(w, h,
@@ -158,20 +158,21 @@ func TestLayeredTargetPaintsSameColoredForeground(t *testing.T) {
 		func(x, y int) (uint32, bool) { return bgCol, x >= w/2 },
 	)
 	b := NewBoard(w, h)
-	// The canvas already shows the logo colour everywhere. That must not be
-	// mistaken for "logo done", or the logo would blend into the background.
+	// The canvas already shows the logo colour everywhere, so the logo is
+	// already visible and must not be repainted.
 	for i := uint32(0); i < w*h; i++ {
 		b.applyObs(i, fgCol, 100)
 	}
 	rules := &Rules{W: w, H: h, C0Us: 1000, KUs: 100}
 	tk := &Token{Slot: 0, Bound: true}
 	e := NewEngine(tgt, b, []*Token{tk}, rules)
-	paints := e.Step(5000)
-	if len(paints) != 1 || int(paints[0].Idx)%w >= w/2 || paints[0].Color != fgCol {
-		t.Fatalf("expected foreground paint despite matching canvas, got %+v", paints)
+	if done, total := e.ForegroundProgress(); done != w*h/2 || total != w*h/2 {
+		t.Fatalf("progress = %d/%d, want %d/%d", done, total, w*h/2, w*h/2)
 	}
-	if done, total := e.ForegroundProgress(); done != 0 || total != w*h/2 {
-		t.Fatalf("progress = %d/%d, want 0/%d", done, total, w*h/2)
+	for _, p := range e.Step(5000) {
+		if p.Color == fgCol {
+			t.Fatalf("repainted a logo pixel the canvas already showed: %+v", p)
+		}
 	}
 }
 
@@ -183,8 +184,17 @@ func TestEngineHandsTokensToBackgroundDynamically(t *testing.T) {
 		func(x, y int) (uint32, bool) { return bgCol, x >= 2 },
 	)
 	b := NewBoard(w, h)
+	// Start from a colour that matches neither layer, then paint 16 of the 20
+	// logo pixels: 80% done, just past the handoff. The background is still
+	// entirely wrong, so the handed-over token has real work to do.
+	wrong := RGBA(9, 9, 9)
 	for i := uint32(0); i < w*h; i++ {
-		b.applyObs(i, fgCol, 100)
+		b.applyObs(i, wrong, 100)
+	}
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		if pos < 16 {
+			b.applyObs(tgt.Idx[pos], fgCol, 200)
+		}
 	}
 	rules := &Rules{W: w, H: h, C0Us: 1000, KUs: 100}
 	var toks []*Token
@@ -192,12 +202,6 @@ func TestEngineHandsTokensToBackgroundDynamically(t *testing.T) {
 		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
 	}
 	e := NewEngine(tgt, b, toks, rules)
-	// 16 of 20 logo pixels are actually painted: 80%, just past the handoff.
-	for pos := 0; pos < tgt.PhaseEnd; pos++ {
-		if pos < 16 {
-			e.attempted[pos] = true
-		}
-	}
 	if got := e.Phase(); got != 1 {
 		t.Fatalf("phase = %d, want 1 once the logo is mostly done", got)
 	}
