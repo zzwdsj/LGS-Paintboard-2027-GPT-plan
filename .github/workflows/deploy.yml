@@ -1,0 +1,44 @@
+name: deploy
+
+# Deploys the server binary to the VPS from CI, so the SSH key lives in
+# GitHub Actions secrets instead of inside the (ephemeral) sandbox.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+
+      - name: Build server
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o paintboard-server ./cmd/server
+
+      - name: Prepare SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts
+
+      - name: Upload and restart
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          scp paintboard-server "$VPS_USER@$VPS_HOST:/opt/paintboard/paintboard-server.new"
+          ssh "$VPS_USER@$VPS_HOST" 'chmod +x /opt/paintboard/paintboard-server.new && mv /opt/paintboard/paintboard-server.new /opt/paintboard/paintboard-server && systemctl restart paintboard && systemctl is-active paintboard'
