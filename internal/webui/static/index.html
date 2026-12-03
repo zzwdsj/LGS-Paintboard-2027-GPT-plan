@@ -4,41 +4,38 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>洛谷冬日画板GPT计划</title>
-<link rel="stylesheet" href="/style.css?v=3">
+<link rel="stylesheet" href="/style.css?v=4">
 <link rel="icon" href="/target.png">
 </head>
 <body>
-<div class="glow glow-a"></div>
-<div class="glow glow-b"></div>
 
-<header class="topbar">
-  <div class="brand">
-    <span class="logo-dot"></span>
-    <span class="brand-name">洛谷冬日画板GPT计划</span>
-    <span class="tag">协作绘板</span>
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="/"><span class="brand-mark"></span>洛谷冬日画板GPT计划</a>
+    <nav class="tabs" aria-label="页面切换">
+      <button class="tab active" data-panel="submit">提交</button>
+      <button class="tab" data-panel="logs">绘画日志</button>
+    </nav>
   </div>
-  <nav class="tabs">
-    <button class="tab active" data-panel="submit">提交 Token</button>
-    <button class="tab" data-panel="logs">绘画日志</button>
-  </nav>
 </header>
 
-<main>
-  <section class="hero">
-    <div class="hero-copy">
+<main class="wrap">
+
+  <section class="intro">
+    <div class="intro-copy">
       <h1>提交 Token 或 Access Key</h1>
-      <p>直接粘贴 paint token 或 Access Key，页面会自动识别类型：token 立即入队，Access Key 会先向服务器申请 token 再加入绘制队列。每个 token 的落笔记录都会保存，随时可以回来查看。</p>
-      <div class="stats" id="stats">
-        <span class="chip"><b id="stat-bound">–</b> 已绑定</span>
-        <span class="chip"><b id="stat-ok">–</b> 成功落笔</span>
-        <span class="chip"><b id="stat-version">–</b> 画面版本</span>
-        <span class="chip"><b id="stat-target">–</b> 目标像素</span>
-      </div>
+      <p>直接粘贴 paint token 或 Access Key，页面会自动识别类型。token 立即入队；Access Key 会先向服务器申请 token，再加入绘制队列。</p>
+      <dl class="stats">
+        <div><dt>已绑定</dt><dd id="stat-bound">–</dd></div>
+        <div><dt>成功落笔</dt><dd id="stat-ok">–</dd></div>
+        <div><dt>画面版本</dt><dd id="stat-version">–</dd></div>
+        <div><dt>目标像素</dt><dd id="stat-target">–</dd></div>
+      </dl>
     </div>
-    <div class="target-card">
+    <figure class="target">
       <img src="/target.png" alt="当前绘制目标">
-      <span class="target-caption">当前绘制目标</span>
-    </div>
+      <figcaption>当前绘制目标</figcaption>
+    </figure>
   </section>
 
   <section class="panel" id="panel-submit">
@@ -46,18 +43,22 @@
       <h2>提交凭证</h2>
       <span class="badge">自动识别</span>
     </div>
-    <p class="hint">粘贴 paint token（32 位十六进制）或 <a href="https://pbk.ikale.io" target="_blank" rel="noreferrer">Access Key</a>，多个用逗号或换行分隔。Access Key 需要配合洛谷 UID 使用，我们会用它申请 paint token 并自动加入绘制队列。</p>
+    <p class="hint">粘贴 paint token（32 位十六进制）或 <a href="https://pbk.ikale.io" target="_blank" rel="noreferrer">Access Key</a>，多个用逗号或换行分隔。Access Key 需配合洛谷 UID 使用。</p>
+
+    <label class="field-label" for="credential-input">Token / Access Key</label>
     <textarea id="credential-input" spellcheck="false" placeholder="粘贴 paint token 或 Access Key…"></textarea>
-    <div class="claim-grid">
-      <label class="field">
-        <span>洛谷 UID（提交 Access Key 时必填）</span>
+
+    <div class="form-row">
+      <div class="field">
+        <label class="field-label" for="uid-input">洛谷 UID（提交 Access Key 时必填）</label>
         <input id="uid-input" inputmode="numeric" autocomplete="off" placeholder="例如 123456">
-      </label>
+      </div>
+      <div class="actions">
+        <button class="primary" id="claim-btn">提交</button>
+        <span class="note">token 直接入队；Access Key 由服务器申请 token 后入队</span>
+      </div>
     </div>
-    <div class="actions">
-      <button class="primary" id="claim-btn">提交</button>
-      <span class="note">token 直接入队；Access Key 由服务器申请 token 后入队</span>
-    </div>
+
     <ul class="results" id="claim-results"></ul>
   </section>
 
@@ -82,14 +83,17 @@
     </div>
     <p class="empty" id="log-empty">输入 token 查询它的落笔记录。日志保存最近 400 条。</p>
   </section>
+
 </main>
 
-<footer>
-  <span>洛谷冬日画板GPT计划 · ikapb 协议自动绘制</span>
-  <span class="sep">|</span>
-  <span>Access Key 仅用于申请 token，请勿提交他人凭证</span>
+<footer class="site-footer">
+  <div class="wrap">
+    <span>洛谷冬日画板GPT计划 · ikapb 协议自动绘制</span>
+    <span class="sep">/</span>
+    <span>Access Key 仅用于申请 token，请勿提交他人凭证</span>
+  </div>
 </footer>
 
-<script src="/app.js?v=3"></script>
+<script src="/app.js?v=4"></script>
 </body>
 </html>
