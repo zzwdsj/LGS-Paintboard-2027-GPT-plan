@@ -769,7 +769,11 @@ func pickScale(baseFg, capacity float64, maxScale int) int {
 func (b *Bot) maybeResize() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.nextResize = time.Now().Add(resizeCheckEvery)
+	now := time.Now()
+	if now.Before(b.nextResize) {
+		return
+	}
+	b.nextResize = now.Add(resizeCheckEvery)
 	if b.cfg.Rebuild == nil || b.cfg.PxPerToken <= 0 || b.tgt == nil || b.eng == nil {
 		return
 	}
