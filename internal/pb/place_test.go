@@ -55,10 +55,18 @@ func TestEngineSetTargetRestartsForeground(t *testing.T) {
 	if eng.Phase() != 0 {
 		t.Fatalf("phase = %d, want 0", eng.Phase())
 	}
-	// The foreground is already correct, so one Step switches to background.
+	// Matching the canvas is not enough: the logo has to be painted by us, so
+	// the background has not started yet.
+	eng.Step(5000)
+	if eng.Phase() != 0 {
+		t.Fatalf("phase = %d, want 0 until the logo is actually painted", eng.Phase())
+	}
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		eng.attempted[pos] = true
+	}
 	eng.Step(5000)
 	if eng.Phase() != 1 {
-		t.Fatalf("phase = %d, want 1 after clean foreground", eng.Phase())
+		t.Fatalf("phase = %d, want 1 after the logo is painted", eng.Phase())
 	}
 	eng.SetTarget(tgt)
 	if eng.Phase() != 0 {

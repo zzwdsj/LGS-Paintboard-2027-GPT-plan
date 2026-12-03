@@ -496,7 +496,7 @@ func (b *Bot) onTick(t *Tick) {
 				b.cfg.OnBind(BindEvent{Token: rec.tk.Secret, Slot: rec.tk.Slot, Status: r.Status})
 			}
 		case recPaint:
-			b.eng.OnResult(rec.tk, r.Status, r.Value, b.serverNow())
+			b.eng.OnResult(rec.tk, rec.idx, r.Status, r.Value, b.serverNow())
 			if b.cfg.OnPaint != nil {
 				b.cfg.OnPaint(PaintEvent{
 					Token:  rec.tk.Secret,
@@ -727,16 +727,18 @@ func (b *Bot) maybeRelocate(initial bool) {
 	b.nextMove = time.Now().Add(cooldown)
 }
 
-// foregroundProgressLocked reports how many foreground pixels already hold the
-// target colour. The caller must hold b.mu.
+// foregroundProgressLocked reports how many foreground pixels we have actually
+// painted. A pixel that merely matches the canvas colour does not count, so a
+// white logo on a white background still shows as unfinished. The caller must
+// hold b.mu.
 func (b *Bot) foregroundProgressLocked() (done, total int) {
 	if b.tgt == nil {
 		return 0, 0
 	}
-	end := b.tgt.PhaseEnd
-	if end <= 0 || end > b.tgt.Len() {
-		end = b.tgt.Len()
+	if b.eng != nil {
+		return b.eng.ForegroundProgress()
 	}
+	end := b.tgt.ForegroundCount()
 	for pos := 0; pos < end; pos++ {
 		c, ok := b.board.Belief(b.tgt.Idx[pos])
 		if ok && c == b.tgt.Colors[pos] {
@@ -939,6 +941,8 @@ func (b *Bot) logStats() {
 	}
 	total := len(b.toks)
 	tgt := b.tgt
+	fgDone, fgTotal := b.foregroundProgressLocked()
+	layer := b.eng.Phase()
 	b.mu.Unlock()
 	knownWrong, unknown := 0, 0
 	if tgt != nil {
@@ -952,9 +956,9 @@ func (b *Bot) logStats() {
 			}
 		}
 	}
-	b.log.Printf("stats: bound %d/%d, painted %d ok / %d rejected, public v%d, target %d px (wrong %d, unknown %d)",
-		bound, total, b.eng.PaintsOK, b.eng.PaintsReject, b.board.Version,
-		tgt.Len(), knownWrong, unknown)
+	b.log.Printf("stats: bound %d/%d, painted %d ok / %d rejected, public v%d, layer %d, fg %d/%d, target %d px (wrong %d, unknown %d)",
+		bound, total, b.eng.PaintsOK, b.eng.PaintsReject, b.board.Version, layer,
+		fgDone, fgTotal, tgt.Len(), knownWrong, unknown)
 	if b.cfg.OnStats != nil {
 		b.cfg.OnStats(Stats{
 			Tokens:       total,

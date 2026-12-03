@@ -34,7 +34,7 @@ func TestEngineFillsChunk(t *testing.T) {
 		}
 		painted[p.Idx] = true
 		// Simulate the server accepting the paint at this instant.
-		e.OnResult(tk, StatusOK, 0, now)
+		e.OnResult(tk, p.Idx, StatusOK, 0, now)
 		tk.HasBrush = true
 		tk.BrushIdx = p.Idx
 		tk.BrushT = now
@@ -134,7 +134,7 @@ func TestLayeredTargetPaintsForegroundFirst(t *testing.T) {
 		if int(p.Idx)%w >= w/2 || p.Color != fgCol {
 			t.Fatalf("painted background early: idx=%d color=%x", p.Idx, p.Color)
 		}
-		e.OnResult(tk, StatusOK, 0, now)
+		e.OnResult(tk, p.Idx, StatusOK, 0, now)
 		tk.HasBrush = true
 		tk.BrushIdx = p.Idx
 		tk.BrushT = now
@@ -150,7 +150,7 @@ func TestLayeredTargetPaintsForegroundFirst(t *testing.T) {
 	}
 }
 
-func TestLayeredTargetSkipsCleanForeground(t *testing.T) {
+func TestLayeredTargetPaintsSameColoredForeground(t *testing.T) {
 	const w, h = 4, 4
 	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
 	tgt := BuildLayeredTarget(w, h,
@@ -158,16 +158,73 @@ func TestLayeredTargetSkipsCleanForeground(t *testing.T) {
 		func(x, y int) (uint32, bool) { return bgCol, x >= w/2 },
 	)
 	b := NewBoard(w, h)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w/2; x++ {
-			b.applyObs(uint32(y*w+x), fgCol, 100)
-		}
+	// The canvas already shows the logo colour everywhere. That must not be
+	// mistaken for "logo done", or the logo would blend into the background.
+	for i := uint32(0); i < w*h; i++ {
+		b.applyObs(i, fgCol, 100)
 	}
 	rules := &Rules{W: w, H: h, C0Us: 1000, KUs: 100}
 	tk := &Token{Slot: 0, Bound: true}
 	e := NewEngine(tgt, b, []*Token{tk}, rules)
 	paints := e.Step(5000)
-	if len(paints) != 1 || int(paints[0].Idx)%w < w/2 || paints[0].Color != bgCol {
-		t.Fatalf("expected background paint, got %+v", paints)
+	if len(paints) != 1 || int(paints[0].Idx)%w >= w/2 || paints[0].Color != fgCol {
+		t.Fatalf("expected foreground paint despite matching canvas, got %+v", paints)
+	}
+	if done, total := e.ForegroundProgress(); done != 0 || total != w*h/2 {
+		t.Fatalf("progress = %d/%d, want 0/%d", done, total, w*h/2)
+	}
+}
+
+func TestEngineHandsTokensToBackgroundDynamically(t *testing.T) {
+	const w, h = 10, 10
+	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, x < 2 },
+		func(x, y int) (uint32, bool) { return bgCol, x >= 2 },
+	)
+	b := NewBoard(w, h)
+	for i := uint32(0); i < w*h; i++ {
+		b.applyObs(i, fgCol, 100)
+	}
+	rules := &Rules{W: w, H: h, C0Us: 1000, KUs: 100}
+	var toks []*Token
+	for i := 0; i < 10; i++ {
+		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, b, toks, rules)
+	// 16 of 20 logo pixels are actually painted: 80%, just past the handoff.
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		if pos < 16 {
+			e.attempted[pos] = true
+		}
+	}
+	if got := e.Phase(); got != 1 {
+		t.Fatalf("phase = %d, want 1 once the logo is mostly done", got)
+	}
+	if e.fgTokens != 9 {
+		t.Fatalf("fgTokens = %d, want 9 of 10", e.fgTokens)
+	}
+	fgCover, bgCover := 0, 0
+	for _, tk := range toks {
+		if tk.LayerStart == 0 {
+			fgCover += tk.ChunkEnd - tk.ChunkStart
+		} else {
+			bgCover += tk.ChunkEnd - tk.ChunkStart
+		}
+	}
+	if fgCover != tgt.PhaseEnd || bgCover != tgt.Len()-tgt.PhaseEnd {
+		t.Fatalf("coverage fg=%d bg=%d", fgCover, bgCover)
+	}
+	gotBG := false
+	for _, p := range e.Step(10_000) {
+		if int(p.Idx)%w >= 2 {
+			gotBG = true
+			if p.Color != bgCol {
+				t.Fatalf("background paint colour %x", p.Color)
+			}
+		}
+	}
+	if !gotBG {
+		t.Fatal("no background paint while only four logo repairs remain")
 	}
 }
