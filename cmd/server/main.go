@@ -36,7 +36,7 @@ func run() error {
 		target   = flag.String("target", setup.Env("PB_TARGET", ""), "target image (png/jpeg/gif)")
 		rectRaw  = flag.String("rect", setup.Env("PB_RECT", ""), `solid rectangle test target "x,y,w,h"`)
 		colorRaw = flag.String("color", setup.Env("PB_COLOR", "#000000"), "colour for -rect")
-		bgRaw    = flag.String("bg", setup.Env("PB_BG", "#0e90d2"), "background colour painted after the target (empty/none disables)")
+		bgRaw    = flag.String("bg", setup.Env("PB_BG", "#000000"), "background colour painted after the target (empty/none disables)")
 		scale    = flag.Int("scale", setup.EnvInt("PB_SCALE", 1), "integer upscale factor for -target")
 		offX     = flag.Int("x", setup.EnvInt("PB_X", -1), "target x offset (-1 = centre, auto when both x/y are -1)")
 		offY     = flag.Int("y", setup.EnvInt("PB_Y", -1), "target y offset (-1 = centre, auto when both x/y are -1)")
