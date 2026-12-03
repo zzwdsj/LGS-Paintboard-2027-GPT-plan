@@ -52,8 +52,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
 	})
-	mux.Handle("/", s.fs)
+	mux.Handle("/", noCache(s.fs))
 	return mux
+}
+
+// noCache stops browsers and CDNs from serving stale UI assets after a deploy.
+func noCache(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		h.ServeHTTP(w, r)
+	})
 }
 
 type submitResult struct {
@@ -229,6 +237,15 @@ func (l *limiter) allow(ip string, limit int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
+	if len(l.hits) > 2048 {
+		// Drop expired windows so a long-running server does not accumulate
+		// one entry per address forever.
+		for k, v := range l.hits {
+			if now.After(v.reset) {
+				delete(l.hits, k)
+			}
+		}
+	}
 	h, ok := l.hits[ip]
 	if !ok || now.After(h.reset) {
 		l.hits[ip] = &hit{n: 1, reset: now.Add(time.Minute)}

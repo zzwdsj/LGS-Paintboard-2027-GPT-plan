@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"paintboard/internal/pb"
@@ -214,6 +215,13 @@ func TestStatsEndpoint(t *testing.T) {
 	if w := do(t, h, "GET", "/", ""); w.Code != http.StatusOK {
 		t.Fatalf("index = %d", w.Code)
 	}
+	w = do(t, h, "GET", "/style.css", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("style = %d", w.Code)
+	}
+	if got := w.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("cache-control = %q, want no-cache", got)
+	}
 }
 
 func mustParse(t *testing.T, s string) [16]byte {
@@ -225,4 +233,162 @@ func mustParse(t *testing.T, s string) [16]byte {
 	var out [16]byte
 	copy(out[:], b)
 	return out
+}
+
+// TestSubmitAcceptsCommonFormats covers the token presentations users paste in:
+// uppercase hex, dashed UUIDs, surrounding whitespace and duplicates.
+func TestSubmitAcceptsCommonFormats(t *testing.T) {
+	srv, store, bot := testServer(t)
+	h := srv.Handler()
+	secret := tokenHex(0x4d)
+	upper := strings.ToUpper(secret)
+	dashed := secret[:8] + "-" + secret[8:12] + "-" + secret[12:16] + "-" + secret[16:20] + "-" + secret[20:]
+	body := `{"tokens":[" ` + upper + ` ","` + dashed + `","zzzz"]}`
+
+	w := do(t, h, "POST", "/api/tokens", body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("submit status = %d body=%s", w.Code, w.Body.String())
+	}
+	var res struct {
+		Results []submitResult `json:"results"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Results) != 3 {
+		t.Fatalf("results = %+v", res.Results)
+	}
+	if res.Results[0].Status != "queued" {
+		t.Fatalf("uppercase token = %+v", res.Results[0])
+	}
+	if res.Results[1].Status != "duplicate" {
+		t.Fatalf("dashed token should be a duplicate = %+v", res.Results[1])
+	}
+	if res.Results[2].OK || res.Results[2].Status != "invalid" {
+		t.Fatalf("bad token = %+v", res.Results[2])
+	}
+	if !store.Exists(mustParse(t, secret)) {
+		t.Fatal("normalized token should be stored")
+	}
+	if _, total := bot.Bound(); total != 1 {
+		t.Fatalf("bot tokens = %d, want 1", total)
+	}
+}
+
+func TestSubmitTooManyTokens(t *testing.T) {
+	srv, _, _ := testServer(t)
+	h := srv.Handler()
+	list := make([]string, 21)
+	for i := range list {
+		list[i] = tokenHex(byte(i + 1))
+	}
+	payload, _ := json.Marshal(map[string]any{"tokens": list})
+	w := do(t, h, "POST", "/api/tokens", string(payload))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("21 tokens = %d, want 400", w.Code)
+	}
+	// Exactly 20 is the documented limit and must pass.
+	w = do(t, h, "POST", "/api/tokens", buildBatch(t, list[:20]))
+	if w.Code != http.StatusOK {
+		t.Fatalf("20 tokens = %d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func buildBatch(t *testing.T, list []string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"tokens": list})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestSubmitRateLimitByXForwardedFor(t *testing.T) {
+	srv, _, _ := testServer(t)
+	h := srv.Handler()
+	post := func() int {
+		r := httptest.NewRequest("POST", "/api/tokens", strings.NewReader(`{"tokens":[]}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	for i := 0; i < 60; i++ {
+		if code := post(); code != http.StatusBadRequest {
+			t.Fatalf("request %d = %d, want 400", i+1, code)
+		}
+	}
+	if code := post(); code != http.StatusTooManyRequests {
+		t.Fatalf("request 61 = %d, want 429", code)
+	}
+	// A different client address is unaffected.
+	r := httptest.NewRequest("POST", "/api/tokens", strings.NewReader(`{"tokens":[]}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Forwarded-For", "198.51.100.7")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("other client = %d, want 400", w.Code)
+	}
+}
+
+func TestLogLookupNormalizesToken(t *testing.T) {
+	srv, store, _ := testServer(t)
+	h := srv.Handler()
+	secret := tokenHex(0x6a)
+	dashed := secret[:8] + "-" + secret[8:12] + "-" + secret[12:16] + "-" + secret[16:20] + "-" + secret[20:]
+	w := do(t, h, "POST", "/api/tokens", `{"token":"`+dashed+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("submit status = %d", w.Code)
+	}
+	store.OnBind(pb.BindEvent{Token: mustParse(t, secret), Slot: 2, Status: pb.StatusOK})
+
+	w = do(t, h, "GET", "/api/log?token="+strings.ToUpper(dashed), "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("log status = %d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Found bool      `json:"found"`
+		Token tokenView `json:"token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Found || resp.Token.Status != "bound" || len(resp.Token.Entries) != 1 {
+		t.Fatalf("log resp = %+v", resp)
+	}
+}
+
+func TestConcurrentSubmitSameToken(t *testing.T) {
+	srv, store, bot := testServer(t)
+	h := srv.Handler()
+	secret := tokenHex(0x5e)
+	const n = 8
+	var wg sync.WaitGroup
+	codes := make([]int, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest("POST", "/api/tokens", strings.NewReader(`{"token":"`+secret+`"}`))
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-Forwarded-For", "203.0.113."+string(rune('1'+i)))
+			h.ServeHTTP(w, r)
+			codes[i] = w.Code
+		}(i)
+	}
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("request %d = %d", i, code)
+		}
+	}
+	if _, total := bot.Bound(); total != 1 {
+		t.Fatalf("bot tokens = %d, want 1", total)
+	}
+	if !store.Exists(mustParse(t, secret)) {
+		t.Fatal("token should be stored once")
+	}
 }

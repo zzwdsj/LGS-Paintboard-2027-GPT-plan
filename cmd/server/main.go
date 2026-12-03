@@ -111,6 +111,7 @@ func run() error {
 		Addr:              *addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       20 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}
 	errCh := make(chan error, 2)

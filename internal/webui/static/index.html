@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Paintboard 2027 · 协作绘板</title>
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/style.css?v=20261203">
 <link rel="icon" href="/target.png">
 </head>
 <body>
@@ -45,7 +45,7 @@
       <span class="badge">无需注册</span>
     </div>
     <p class="hint">支持一次提交多个 token，用逗号或换行分隔。token 是服务器发放的 32 位十六进制 UUID，例如 <code>0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0</code>。</p>
-    <textarea id="token-input" spellcheck="false" placeholder="粘贴你的 paint token…"></textarea>
+    <textarea id="token-input" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="粘贴你的 paint token…"></textarea>
     <div class="actions">
       <button class="primary" id="submit-btn">提交</button>
       <span class="note">提交后立即加入绘制队列，绑定成功后开始落笔</span>
@@ -59,7 +59,7 @@
       <span class="badge" id="log-badge">凭 token 查询</span>
     </div>
     <div class="search">
-      <input id="log-token" spellcheck="false" placeholder="粘贴你提交过的 token">
+      <input id="log-token" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="粘贴你提交过的 token">
       <button class="primary" id="log-btn">查询</button>
       <label class="auto"><input type="checkbox" id="auto-refresh" checked> 自动刷新</label>
     </div>
@@ -82,6 +82,6 @@
   <span>token 仅用于绘制与日志查询，请勿提交他人 token</span>
 </footer>
 
-<script src="/app.js"></script>
+<script src="/app.js?v=20261203"></script>
 </body>
 </html>
