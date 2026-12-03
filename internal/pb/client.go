@@ -7,10 +7,39 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+// PaintEvent describes one paint result, reported through Config.OnPaint.
+type PaintEvent struct {
+	Token  [16]byte
+	Slot   uint16
+	Tick   uint64
+	Idx    uint32
+	Color  uint32
+	Status uint8
+	Value  uint32
+}
+
+// BindEvent describes one bind result, reported through Config.OnBind.
+type BindEvent struct {
+	Token  [16]byte
+	Slot   uint16
+	Status uint8
+}
+
+// Stats is a periodic snapshot of the running bot.
+type Stats struct {
+	Tokens       int
+	Bound        int
+	PaintsOK     uint64
+	PaintsReject uint64
+	Version      uint64
+	TargetPx     int
+}
 
 // Config configures a Bot.
 type Config struct {
@@ -22,6 +51,12 @@ type Config struct {
 	Timeout time.Duration // 0 = run forever
 	Debug   bool
 	Logger  *log.Logger
+
+	// OnBind, OnPaint and OnStats are invoked from the bot loop. They must not
+	// block; hand off expensive work to another goroutine.
+	OnBind  func(BindEvent)
+	OnPaint func(PaintEvent)
+	OnStats func(Stats)
 }
 
 // Bot keeps one WebSocket connection alive and paints the target picture.
@@ -33,6 +68,7 @@ type Bot struct {
 	eng   *Engine
 	toks  []*Token
 
+	mu     sync.Mutex
 	bySlot map[uint16]*Token
 	recs   []record
 
@@ -74,6 +110,11 @@ type event struct {
 
 // Run connects and paints until the configured timeout elapses.
 func Run(ctx context.Context, cfg Config) error {
+	return New(cfg).Run(ctx)
+}
+
+// New builds a Bot. Use the returned handle to add tokens at run time.
+func New(cfg Config) *Bot {
 	if cfg.Logger == nil {
 		cfg.Logger = log.Default()
 	}
@@ -92,7 +133,55 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Timeout > 0 {
 		b.stopAt = time.Now().Add(cfg.Timeout)
 	}
+	return b
+}
 
+// AddToken registers a paint token. It returns the slot and true when the token
+// was new; duplicates and a full server-side slot table return false.
+func (b *Bot) AddToken(secret [16]byte) (uint16, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, tk := range b.toks {
+		if tk.Secret == secret {
+			return tk.Slot, false
+		}
+	}
+	if b.rules != nil && len(b.toks) >= int(b.rules.MaxSlots) {
+		return 0, false
+	}
+	used := make(map[uint16]bool, len(b.toks))
+	for _, tk := range b.toks {
+		used[tk.Slot] = true
+	}
+	var slot uint16
+	for used[slot] {
+		slot++
+	}
+	tk := &Token{Slot: slot, Secret: secret}
+	b.toks = append(b.toks, tk)
+	b.bySlot[slot] = tk
+	if b.eng != nil {
+		// b.toks may have been reallocated by append, so hand the engine the
+		// current slice instead of calling Repartition on a stale header.
+		b.eng.SetTokens(b.toks)
+	}
+	return slot, true
+}
+
+// Bound reports how many tokens currently hold a server-side binding.
+func (b *Bot) Bound() (bound, total int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, tk := range b.toks {
+		if tk.Bound {
+			bound++
+		}
+	}
+	return bound, len(b.toks)
+}
+
+// Run connects and paints until the configured timeout elapses.
+func (b *Bot) Run(ctx context.Context) error {
 	var backoff = time.Second
 	for {
 		if ctx.Err() != nil {
@@ -101,7 +190,7 @@ func Run(ctx context.Context, cfg Config) error {
 		if !b.stopAt.IsZero() && time.Now().After(b.stopAt) {
 			return nil
 		}
-		b.log.Printf("connecting to %s (public=%v, since=%d)", cfg.Server, cfg.Public, b.board.Version)
+		b.log.Printf("connecting to %s (public=%v, since=%d)", b.cfg.Server, b.cfg.Public, b.board.Version)
 		err := b.runOnce(ctx)
 		if err == nil {
 			return nil
@@ -258,10 +347,6 @@ func parseEvent(p []byte) (*event, error) {
 func (b *Bot) handle(ev event) {
 	switch ev.kind {
 	case MsgRules:
-		b.rules = ev.rules
-		// ServerUs is stamped when the RULES frame is written. Without an
-		// upstream delay estimate this puts us slightly behind the server, which
-		// is safe; OK results refine it quickly (see onTick).
 		b.clockOff = int64(ev.rules.ServerUs) - time.Now().UnixMicro()
 		b.clocks = b.clocks[:0]
 		if b.board.W != ev.rules.W || b.board.H != ev.rules.H {
@@ -269,12 +354,18 @@ func (b *Bot) handle(ev event) {
 				ev.rules.W, ev.rules.H, b.board.W, b.board.H)
 			return
 		}
+		b.mu.Lock()
+		b.rules = ev.rules
 		if b.eng == nil {
 			b.eng = NewEngine(b.cfg.Target, b.board, b.toks, b.rules)
-			b.log.Printf("rules: %dx%d, cooldown %.3fs + %.3fs/px, sonar r=%d, tps=%d, delay=%dms",
-				ev.rules.W, ev.rules.H, float64(ev.rules.C0Us)/1e6,
-				float64(ev.rules.KUs)/1e6, ev.rules.R, ev.rules.TPS, ev.rules.PublicDelayMs)
+		} else {
+			b.eng.Rules = b.rules
+			b.eng.Repartition()
 		}
+		b.mu.Unlock()
+		b.log.Printf("rules: %dx%d, cooldown %.3fs + %.3fs/px, sonar r=%d, tps=%d, delay=%dms",
+			ev.rules.W, ev.rules.H, float64(ev.rules.C0Us)/1e6,
+			float64(ev.rules.KUs)/1e6, ev.rules.R, ev.rules.TPS, ev.rules.PublicDelayMs)
 	case MsgSnapshot:
 		b.board.ApplySnapshot(ev.snap)
 		if b.cfg.Debug {
@@ -290,6 +381,10 @@ func (b *Bot) handle(ev event) {
 }
 
 func (b *Bot) onTick(t *Tick) {
+	// AddToken (HTTP handler) may mutate the token list and repartition the
+	// engine concurrently; hold the same lock the pump uses.
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	var okRecs []record
 	for _, r := range t.Results {
 		if len(b.recs) == 0 {
@@ -308,8 +403,22 @@ func (b *Bot) onTick(t *Tick) {
 				rec.tk.NextBind = b.serverNow() + 5_000_000
 				b.log.Printf("bind slot %d uid %d failed: %s", rec.tk.Slot, rec.tk.UID, StatusName(r.Status))
 			}
+			if b.cfg.OnBind != nil {
+				b.cfg.OnBind(BindEvent{Token: rec.tk.Secret, Slot: rec.tk.Slot, Status: r.Status})
+			}
 		case recPaint:
 			b.eng.OnResult(rec.tk, r.Status, r.Value, b.serverNow())
+			if b.cfg.OnPaint != nil {
+				b.cfg.OnPaint(PaintEvent{
+					Token:  rec.tk.Secret,
+					Slot:   rec.tk.Slot,
+					Tick:   t.TickNo,
+					Idx:    rec.idx,
+					Color:  rec.color,
+					Status: r.Status,
+					Value:  r.Value,
+				})
+			}
 			if b.cfg.Debug {
 				b.log.Printf("tick %d result slot %d: %s value %d", t.TickNo, rec.tk.Slot, StatusName(r.Status), r.Value)
 			}
@@ -385,6 +494,8 @@ func (b *Bot) onTick(t *Tick) {
 }
 
 func (b *Bot) pump(conn *websocket.Conn) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	now := b.serverNow()
 	var binds []Bind
 	for _, tk := range b.toks {
@@ -429,12 +540,15 @@ func (b *Bot) logStats() {
 	if b.eng == nil {
 		return
 	}
+	b.mu.Lock()
 	bound := 0
 	for _, tk := range b.toks {
 		if tk.Bound {
 			bound++
 		}
 	}
+	total := len(b.toks)
+	b.mu.Unlock()
 	knownWrong, unknown := 0, 0
 	for pos := 0; pos < b.cfg.Target.Len(); pos++ {
 		idx := b.cfg.Target.Idx[pos]
@@ -446,8 +560,18 @@ func (b *Bot) logStats() {
 		}
 	}
 	b.log.Printf("stats: bound %d/%d, painted %d ok / %d rejected, public v%d, target %d px (wrong %d, unknown %d)",
-		bound, len(b.toks), b.eng.PaintsOK, b.eng.PaintsReject, b.board.Version,
+		bound, total, b.eng.PaintsOK, b.eng.PaintsReject, b.board.Version,
 		b.cfg.Target.Len(), knownWrong, unknown)
+	if b.cfg.OnStats != nil {
+		b.cfg.OnStats(Stats{
+			Tokens:       total,
+			Bound:        bound,
+			PaintsOK:     b.eng.PaintsOK,
+			PaintsReject: b.eng.PaintsReject,
+			Version:      b.board.Version,
+			TargetPx:     b.cfg.Target.Len(),
+		})
+	}
 	if b.cfg.Debug && (knownWrong > 0 || unknown > 0) {
 		for pos := 0; pos < b.cfg.Target.Len(); pos++ {
 			idx := b.cfg.Target.Idx[pos]

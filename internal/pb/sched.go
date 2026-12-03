@@ -41,12 +41,25 @@ type Engine struct {
 func NewEngine(t *Target, b *Board, tokens []*Token, rules *Rules) *Engine {
 	e := &Engine{T: t, B: b, Tokens: tokens, Rules: rules}
 	e.pendingUntil = make([]uint64, t.W*t.H)
-	n := t.Len()
-	for i, tk := range tokens {
-		tk.ChunkStart = i * n / len(tokens)
-		tk.ChunkEnd = (i + 1) * n / len(tokens)
-	}
+	e.Repartition()
 	return e
+}
+
+// Repartition cuts the target into one contiguous Hilbert-ordered chunk per
+// token. Call it after the token set changes.
+func (e *Engine) Repartition() {
+	n := e.T.Len()
+	for i, tk := range e.Tokens {
+		tk.ChunkStart = i * n / len(e.Tokens)
+		tk.ChunkEnd = (i + 1) * n / len(e.Tokens)
+	}
+}
+
+// SetTokens replaces the token list (which may have been reallocated by the
+// bot) and repartitions the target.
+func (e *Engine) SetTokens(tokens []*Token) {
+	e.Tokens = tokens
+	e.Repartition()
 }
 
 // Step returns the paints that should be sent right now (server time nowUs).

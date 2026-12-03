@@ -1,6 +1,10 @@
 package pb
 
-import "testing"
+import (
+	"io"
+	"log"
+	"testing"
+)
 
 func TestEngineFillsChunk(t *testing.T) {
 	const w, h = 8, 8
@@ -62,6 +66,32 @@ func TestEngineRepairsWrongPixels(t *testing.T) {
 	paints := e.Step(5000)
 	if len(paints) != 1 || paints[0].Idx != 5 || paints[0].Color != want {
 		t.Fatalf("paints %+v", paints)
+	}
+}
+
+func TestAddTokenAfterEngineCreated(t *testing.T) {
+	const w, h = 8, 8
+	tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) { return 1, true })
+	b := New(Config{Target: tgt, Logger: log.New(io.Discard, "", 0)})
+	// Mirrors what happens once RULES arrives with no tokens yet.
+	b.eng = NewEngine(tgt, b.board, b.toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+
+	var secret [16]byte
+	secret[0] = 1
+	slot, ok := b.AddToken(secret)
+	if !ok {
+		t.Fatal("AddToken should accept a new token")
+	}
+	// b.toks was nil before the append, so the engine must have been handed the
+	// reallocated slice; otherwise the token would never be scheduled.
+	if len(b.eng.Tokens) != 1 || b.eng.Tokens[0].Slot != slot {
+		t.Fatalf("engine tokens = %+v", b.eng.Tokens)
+	}
+	if got := b.eng.Tokens[0]; got.ChunkStart != 0 || got.ChunkEnd != w*h {
+		t.Fatalf("chunk = %d-%d", got.ChunkStart, got.ChunkEnd)
+	}
+	if _, ok := b.AddToken(secret); ok {
+		t.Fatal("duplicate AddToken should return false")
 	}
 }
 

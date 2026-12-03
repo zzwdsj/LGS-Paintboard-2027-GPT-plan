@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paintboard 2027 · 协作绘板</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="/target.png">
+</head>
+<body>
+<div class="glow glow-a"></div>
+<div class="glow glow-b"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="logo-dot"></span>
+    <span class="brand-name">Paintboard 2027</span>
+    <span class="tag">协作绘板</span>
+  </div>
+  <nav class="tabs">
+    <button class="tab active" data-panel="submit">提交 Token</button>
+    <button class="tab" data-panel="logs">绘画日志</button>
+  </nav>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="hero-copy">
+      <h1>把你的 token 交给画板</h1>
+      <p>提交 paint token，机器人会用它在共享画布上绘制当前目标图。每个 token 的落笔记录都会保存，随时可以凭 token 回来查看。</p>
+      <div class="stats" id="stats">
+        <span class="chip"><b id="stat-bound">–</b> 已绑定</span>
+        <span class="chip"><b id="stat-ok">–</b> 成功落笔</span>
+        <span class="chip"><b id="stat-version">–</b> 画面版本</span>
+        <span class="chip"><b id="stat-target">–</b> 目标像素</span>
+      </div>
+    </div>
+    <div class="target-card">
+      <img src="/target.png" alt="当前绘制目标">
+      <span class="target-caption">当前绘制目标</span>
+    </div>
+  </section>
+
+  <section class="panel" id="panel-submit">
+    <div class="panel-head">
+      <h2>提交 Token</h2>
+      <span class="badge">无需注册</span>
+    </div>
+    <p class="hint">支持一次提交多个 token，用逗号或换行分隔。token 是服务器发放的 32 位十六进制 UUID，例如 <code>0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0</code>。</p>
+    <textarea id="token-input" spellcheck="false" placeholder="粘贴你的 paint token…"></textarea>
+    <div class="actions">
+      <button class="primary" id="submit-btn">提交</button>
+      <span class="note">提交后立即加入绘制队列，绑定成功后开始落笔</span>
+    </div>
+    <ul class="results" id="submit-results"></ul>
+  </section>
+
+  <section class="panel hidden" id="panel-logs">
+    <div class="panel-head">
+      <h2>绘画日志</h2>
+      <span class="badge" id="log-badge">凭 token 查询</span>
+    </div>
+    <div class="search">
+      <input id="log-token" spellcheck="false" placeholder="粘贴你提交过的 token">
+      <button class="primary" id="log-btn">查询</button>
+      <label class="auto"><input type="checkbox" id="auto-refresh" checked> 自动刷新</label>
+    </div>
+    <div class="log-meta" id="log-meta"></div>
+    <div class="table-wrap">
+      <table class="log-table" id="log-table">
+        <thead>
+          <tr><th>时间</th><th>事件</th><th>坐标</th><th>颜色</th><th>结果</th><th>详情</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p class="empty" id="log-empty">输入 token 查询它的落笔记录。日志保存最近 400 条。</p>
+  </section>
+</main>
+
+<footer>
+  <span>Paintboard 2027 · ikapb 协议自动绘制</span>
+  <span class="sep">|</span>
+  <span>token 仅用于绘制与日志查询，请勿提交他人 token</span>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>

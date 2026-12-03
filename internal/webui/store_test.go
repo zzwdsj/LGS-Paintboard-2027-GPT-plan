@@ -1,0 +1,172 @@
+package webui
+
+import (
+	"io"
+	"log"
+	"testing"
+
+	"paintboard/internal/pb"
+)
+
+func testSecret(b byte) [16]byte {
+	var s [16]byte
+	for i := range s {
+		s[i] = b
+	}
+	return s
+}
+
+func newTestStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := NewStore(t.TempDir(), 8, 6, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	return s
+}
+
+func TestStoreAddAndSnapshot(t *testing.T) {
+	s := newTestStore(t)
+	secret := testSecret(0xab)
+	if s.Exists(secret) {
+		t.Fatal("token should not exist yet")
+	}
+	st := s.Add(secret)
+	if st.ID != tokenID(secret) {
+		t.Fatalf("id = %q", st.ID)
+	}
+	if !s.Exists(secret) {
+		t.Fatal("token should exist")
+	}
+	if got := s.Add(secret); got != st {
+		t.Fatal("second Add should return the same state")
+	}
+
+	s.OnBind(pb.BindEvent{Token: secret, Slot: 3, Status: pb.StatusOK})
+	s.OnPaint(pb.PaintEvent{
+		Token: secret, Slot: 3, Tick: 42, Idx: 9,
+		Color: pb.RGBA(0xff, 0, 0), Status: pb.StatusOK,
+	})
+
+	view, ok := s.Snapshot(st.ID)
+	if !ok {
+		t.Fatal("Snapshot should find the token")
+	}
+	if view.Status != "bound" {
+		t.Fatalf("status = %q, want bound", view.Status)
+	}
+	if view.Masked != Masked(secret) {
+		t.Fatalf("masked = %q", view.Masked)
+	}
+	if view.W != 8 || view.H != 6 {
+		t.Fatalf("size = %dx%d", view.W, view.H)
+	}
+	if len(view.Entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(view.Entries))
+	}
+	// Newest first.
+	if view.Entries[0].Kind != "paint" || view.Entries[0].Idx != 9 || view.Entries[0].Text != "OK" {
+		t.Fatalf("newest entry = %+v", view.Entries[0])
+	}
+	if view.Entries[1].Kind != "bind" || view.Entries[1].Slot != 3 {
+		t.Fatalf("oldest entry = %+v", view.Entries[1])
+	}
+	if _, ok := s.Snapshot("missing"); ok {
+		t.Fatal("Snapshot should not find an unknown id")
+	}
+}
+
+func TestStoreBindFailureMarksInvalid(t *testing.T) {
+	s := newTestStore(t)
+	secret := testSecret(0x01)
+	st := s.Add(secret)
+	s.OnBind(pb.BindEvent{Token: secret, Slot: 0, Status: pb.StatusBadToken})
+	view, _ := s.Snapshot(st.ID)
+	if view.Status != "invalid" {
+		t.Fatalf("status = %q, want invalid", view.Status)
+	}
+	if len(view.Entries) != 1 || view.Entries[0].Text != "BAD_PAINT_TOKEN" {
+		t.Fatalf("entries = %+v", view.Entries)
+	}
+}
+
+func TestStoreUnknownEventsIgnored(t *testing.T) {
+	s := newTestStore(t)
+	s.OnBind(pb.BindEvent{Token: testSecret(0x55), Status: pb.StatusOK})
+	s.OnPaint(pb.PaintEvent{Token: testSecret(0x55), Status: pb.StatusOK})
+	if len(s.order) != 0 {
+		t.Fatalf("store should stay empty, has %d tokens", len(s.order))
+	}
+}
+
+func TestStoreEntryCap(t *testing.T) {
+	s := newTestStore(t)
+	secret := testSecret(0x22)
+	st := s.Add(secret)
+	for i := 0; i < entryCap+50; i++ {
+		s.OnPaint(pb.PaintEvent{Token: secret, Status: pb.StatusOK})
+	}
+	view, _ := s.Snapshot(st.ID)
+	if len(view.Entries) != entryCap {
+		t.Fatalf("entries = %d, want %d", len(view.Entries), entryCap)
+	}
+}
+
+func TestStorePersistence(t *testing.T) {
+	dir := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	s, err := NewStore(dir, 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := testSecret(0x7f)
+	s.Add(secret)
+	s.OnBind(pb.BindEvent{Token: secret, Slot: 1, Status: pb.StatusOK})
+	s.OnPaint(pb.PaintEvent{Token: secret, Slot: 1, Idx: 2, Status: pb.StatusOK})
+	s.Flush()
+
+	again, err := NewStore(dir, 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted := again.Persisted()
+	if len(persisted) != 1 || persisted[0] != secret {
+		t.Fatalf("persisted = %v", persisted)
+	}
+	view, ok := again.Snapshot(tokenID(secret))
+	if !ok {
+		t.Fatal("token should reload")
+	}
+	if len(view.Entries) != 2 {
+		t.Fatalf("reloaded entries = %d, want 2", len(view.Entries))
+	}
+	// Status is restored from the log file, not the registry.
+	if view.Status != "queued" {
+		t.Fatalf("reloaded status = %q", view.Status)
+	}
+}
+
+func TestStoreMasked(t *testing.T) {
+	secret := testSecret(0x00)
+	got := Masked(secret)
+	if got != "0000…0000" {
+		t.Fatalf("Masked = %q", got)
+	}
+}
+
+func TestParseToken(t *testing.T) {
+	if _, err := parseToken("zz"); err == nil {
+		t.Fatal("expected error for bad hex")
+	}
+	secret := testSecret(0x11)
+	if _, err := parseToken("1111"); err == nil {
+		t.Fatal("expected error for short token")
+	}
+	got, err := parseToken("11111111111111111111111111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != secret {
+		t.Fatalf("parsed = %x", got)
+	}
+}
