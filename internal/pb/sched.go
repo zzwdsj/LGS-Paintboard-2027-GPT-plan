@@ -220,7 +220,13 @@ func (e *Engine) buildRegions() {
 // colour boundary. Those pixels carry the shape; the flat inside of a stroke
 // carries almost nothing.
 func (e *Engine) isStrokeEdge(pos, fgN int) bool {
-	t := e.T
+	return targetEdge(e.T, pos, fgN)
+}
+
+// targetEdge reports whether a foreground pixel sits on the silhouette or on a
+// colour boundary of t. Placement scoring uses the same definition as the
+// scheduler so both agree on which pixels carry the shape.
+func targetEdge(t *Target, pos, fgN int) bool {
 	idx := t.Idx[pos]
 	x, y := int(idx)%t.W, int(idx)/t.W
 	want := t.Colors[pos]

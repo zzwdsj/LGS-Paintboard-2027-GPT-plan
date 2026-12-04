@@ -693,14 +693,18 @@ func (b *Bot) onTick(t *Tick) {
 	}
 }
 
-// maybeRelocate moves the picture to a quieter spot. The score combines the
-// directly fetched canvas (snapshot diffs plus public changes) with live
-// overwrite evidence reported by the tokens' sonar. The first call picks the
-// initial position from the canvas alone.
+// maybeRelocate places the picture on terrain that can actually hold it.
 //
-// Relocation is deliberately conservative: a move needs several consecutive bad
-// surveys, is skipped while the logo is already mostly complete, and backs off
-// exponentially when the new spot turns out to be contested as well.
+// The score combines update frequency (canvas heat and sonar overwrites),
+// foreign occupancy, the damage such activity would do to the picture's key
+// areas, and how close the surrounding terrain's sustainable size is to the
+// token-estimated size. The first call picks the initial position from the
+// canvas alone.
+//
+// Relocation is deliberately conservative: the current spot has to be full or
+// churning enough that the picture cannot continue, several consecutive surveys
+// have to agree, the logo must not be mostly complete, and the candidate has to
+// be clearly roomier. Otherwise the bot stays put.
 func (b *Bot) maybeRelocate(initial bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -712,7 +716,6 @@ func (b *Bot) maybeRelocate(initial bool) {
 	streakNeed := moveBadStreak
 	maxDist := 0
 	prefNear := false
-	useCrowded := true
 	if b.strict {
 		// Official rules: the public view is 10 minutes stale and every pixel
 		// of brush travel costs a second, so moves are rarer, need more
@@ -725,7 +728,6 @@ func (b *Bot) maybeRelocate(initial bool) {
 		streakNeed = 3
 		maxDist = strictMoveRadius
 		prefNear = true
-		useCrowded = false
 	}
 	if initial {
 		if !b.initialPos || b.board.Version == 0 {
@@ -766,13 +768,15 @@ func (b *Bot) maybeRelocate(initial bool) {
 		opt.MaxDist = maxDist
 		opt.PrefNear = prefNear
 	}
-	p := BestPlacement(b.board, opt)
+	occ := b.board.Occupancy()
+	area := b.tokenAreaLocked()
+	key := BuildKeyWeights(b.tgt)
+	p := BestTerrainPlacement(b.board, opt, key, area)
 	if !initial {
-		// Combine both signals: the direct canvas heat map and the live
-		// token sonar survey. Either sustained overwrites of our pixels or a
-		// clearly hotter area than the best alternative justifies a move.
-		curHeat, bad, good := b.board.RegionScore(x0, y0, iw, ih)
-		newHeat, _, _ := b.board.RegionScore(p.X, p.Y, iw, ih)
+		// The current spot must genuinely be unable to continue: sustained
+		// overwrites of our pixels and either almost no free surface or terrain
+		// capacity far below what the tokens could hold.
+		_, bad, good := b.board.RegionScore(x0, y0, iw, ih)
 		overwrite := 0.0
 		if bad+good > 0 {
 			overwrite = float64(bad) / float64(bad+good)
@@ -782,26 +786,51 @@ func (b *Bot) maybeRelocate(initial bool) {
 		} else {
 			b.badStreak = 0
 		}
-		contested := b.badStreak >= streakNeed
-		crowded := useCrowded && curHeat > 8000 && newHeat*2+1000 < curHeat
+		cur := b.terrainAround(x0, y0, iw, ih, occ)
+		curCap := cur.Capacity(area)
+		starved := cur.Occupancy() > 0.85
+		if area > 0 && curCap < 0.5*area {
+			starved = true
+		}
 		done, total := b.foregroundProgressLocked()
 		progress := 0.0
 		if total > 0 {
 			progress = float64(done) / float64(total)
 		}
-		b.log.Printf("survey: logo (%d,%d) %dx%d heat %d->%d, overwrite %.2f (%d/%d), done %.0f%%, contested=%v crowded=%v",
-			x0, y0, iw, ih, curHeat, newHeat, overwrite, bad, bad+good, progress*100, contested, crowded)
-		if progress >= winningRatio || (!contested && !crowded) {
+		contested := b.badStreak >= streakNeed
+		b.log.Printf("survey: logo (%d,%d) %dx%d occupancy %.2f, capacity %.0f/%.0f, overwrite %.2f (%d/%d), done %.0f%%, contested=%v starved=%v",
+			x0, y0, iw, ih, cur.Occupancy(), curCap, area, overwrite, bad, bad+good, progress*100, contested, starved)
+		if progress >= winningRatio || !starved {
 			b.badStreak, b.moveStreak = 0, 0
 			return
 		}
-		if p.X == x0 && p.Y == y0 {
+		if !contested || (p.X == x0 && p.Y == y0) {
+			return
+		}
+		// Do not move for a marginal improvement: the candidate has to offer
+		// clearly more sustainable room than the current spot.
+		next := b.terrainAround(p.X, p.Y, iw, ih, occ)
+		if area > 0 {
+			if next.Capacity(area) < curCap*1.4 {
+				b.log.Printf("relocate: candidate (%d,%d) capacity %.0f is not clearly better than %.0f", p.X, p.Y, next.Capacity(area), curCap)
+				return
+			}
+		} else if next.FreeFraction() < cur.FreeFraction()*1.4 {
 			return
 		}
 	}
-	tgt, err := b.cfg.Rebuild(b.scale, p.X, p.Y)
+	scale := b.scale
+	if initial && area > 0 {
+		// Size the first placement to what both the tokens and the terrain
+		// around the chosen spot can sustain.
+		terr := b.terrainAround(p.X, p.Y, iw, ih, occ)
+		if s := b.scaleForCapacityLocked(terr.Capacity(area)); s > 0 {
+			scale = s
+		}
+	}
+	tgt, err := b.cfg.Rebuild(scale, p.X, p.Y)
 	if err != nil {
-		b.log.Printf("place: rebuild at (%d,%d) scale %.2f: %v", p.X, p.Y, b.scale, err)
+		b.log.Printf("place: rebuild at (%d,%d) scale %.2f: %v", p.X, p.Y, scale, err)
 		return
 	}
 	if tgt.W != b.board.W || tgt.H != b.board.H {
@@ -810,8 +839,11 @@ func (b *Bot) maybeRelocate(initial bool) {
 	}
 	if initial {
 		heat, _, _ := b.board.RegionScore(x0, y0, iw, ih)
-		b.log.Printf("placement: logo (%d,%d) -> (%d,%d), old heat %d", x0, y0, p.X, p.Y, heat)
+		terr := b.terrainAround(p.X, p.Y, iw, ih, occ)
+		b.log.Printf("placement: logo (%d,%d) -> (%d,%d), scale %.2f, old heat %d, new occupancy %.2f, capacity %.0f/%.0f",
+			x0, y0, p.X, p.Y, scale, heat, terr.Occupancy(), terr.Capacity(area), area)
 		b.moveStreak = 0
+		b.sizePending = false
 	} else {
 		_, bad, good := b.board.RegionScore(x0, y0, iw, ih)
 		heat, _, _ := b.board.RegionScore(p.X, p.Y, iw, ih)
@@ -819,10 +851,13 @@ func (b *Bot) maybeRelocate(initial bool) {
 		if bad+good > 0 {
 			ov = float64(bad) / float64(bad+good)
 		}
-		b.log.Printf("relocate: logo (%d,%d) -> (%d,%d), overwrite %.2f (%d/%d), new heat %d",
-			x0, y0, p.X, p.Y, ov, bad, bad+good, heat)
+		cur := b.terrainAround(x0, y0, iw, ih, occ)
+		next := b.terrainAround(p.X, p.Y, iw, ih, occ)
+		b.log.Printf("relocate: logo (%d,%d) -> (%d,%d), overwrite %.2f (%d/%d), new heat %d, capacity %.0f -> %.0f",
+			x0, y0, p.X, p.Y, ov, bad, bad+good, heat, cur.Capacity(area), next.Capacity(area))
 		b.moveStreak++
 	}
+	b.scale = scale
 	b.tgt = tgt
 	b.eng.SetTarget(tgt)
 	b.board.ResetLive()
@@ -833,6 +868,12 @@ func (b *Bot) maybeRelocate(initial bool) {
 		cooldown *= 2
 	}
 	b.nextMove = time.Now().Add(cooldown)
+}
+
+// terrainAround summarizes the expanded window around a picture rectangle.
+func (b *Bot) terrainAround(x, y, w, h int, occ []uint32) Terrain {
+	x0, y0, x1, y1 := terrainWindow(x, y, w, h, b.board.W, b.board.H)
+	return b.board.TerrainAt(x0, y0, x1-x0, y1-y0, occ)
 }
 
 // foregroundProgressLocked reports how many foreground pixels we have actually
@@ -879,6 +920,66 @@ func pickScale(baseFg, haloFg, capacity, maxScale float64) float64 {
 		s = maxScale
 	}
 	return math.Round(s*100) / 100
+}
+
+// tokenAreaLocked is the token-only foreground capacity in pixels. It is zero
+// when automatic sizing is disabled or no token is active. The caller must hold
+// b.mu.
+func (b *Bot) tokenAreaLocked() float64 {
+	if b.cfg.PxPerToken <= 0 || b.tgt == nil {
+		return 0
+	}
+	px := b.cfg.PxPerToken
+	if b.rules != nil {
+		px = b.rules.PixelsPerToken(px)
+	}
+	n := len(b.toks)
+	if px <= 0 || n == 0 {
+		return 0
+	}
+	return AffordableArea(float64(n) * float64(px))
+}
+
+// scaleForCapacityLocked returns the scale whose foreground fits capacity,
+// using the current target to estimate the base picture and the halo. The
+// caller must hold b.mu.
+func (b *Bot) scaleForCapacityLocked(capacity float64) float64 {
+	if b.tgt == nil || capacity <= 0 || b.tgt.SrcW <= 0 || b.tgt.SrcH <= 0 {
+		return b.scale
+	}
+	cur := b.scale
+	if cur < minScale {
+		cur = minScale
+	}
+	fgCur := b.tgt.ForegroundCount()
+	if fgCur <= 0 {
+		return b.scale
+	}
+	base := float64(b.tgt.BasePx)
+	if base <= 0 {
+		base = float64(fgCur) / (cur * cur) // fall back for hand-built targets
+	}
+	// The halo contributes fgCur - base·cur² pixels, i.e. halo·cur at this
+	// scale. Estimate the scale-1 halo so pickScale can fit the full budget.
+	halo := (float64(fgCur) - base*cur*cur) / cur
+	if halo < 0 {
+		halo = 0
+	}
+	maxScale := b.cfg.MaxScale
+	if maxScale < cur {
+		maxScale = cur
+	}
+	maxFit := float64(b.board.W) / float64(b.tgt.SrcW)
+	if v := float64(b.board.H) / float64(b.tgt.SrcH); v < maxFit {
+		maxFit = v
+	}
+	if maxFit < minScale {
+		maxFit = minScale
+	}
+	if maxScale > maxFit {
+		maxScale = maxFit
+	}
+	return pickScale(base, halo, capacity, maxScale)
 }
 
 // maybeResize re-sizes the picture when the token count no longer matches it.
@@ -944,34 +1045,23 @@ func (b *Bot) maybeResize() {
 	if fgCur <= 0 {
 		return
 	}
-	base := float64(b.tgt.BasePx)
-	if base <= 0 {
-		base = float64(fgCur) / (cur * cur) // fall back for hand-built targets
-	}
-	// The halo contributes fgCur - base·cur² pixels, i.e. halo·cur at this
-	// scale. Estimate the scale-1 halo so pickScale can fit the full budget.
-	halo := (float64(fgCur) - base*cur*cur) / cur
-	if halo < 0 {
-		halo = 0
-	}
 	// Bigger pictures cover more of the public board, so more players compete
 	// for them; the encroachment-aware area is solved in closed form.
-	capacity := AffordableArea(float64(n) * float64(pxPerToken))
-	maxScale := b.cfg.MaxScale
-	if maxScale < cur {
-		maxScale = cur
+	capacity := b.tokenAreaLocked()
+	if capacity <= 0 {
+		return
 	}
-	maxFit := float64(b.board.W) / float64(b.tgt.SrcW)
-	if v := float64(b.board.H) / float64(b.tgt.SrcH); v < maxFit {
-		maxFit = v
+	// The terrain around the current spot also bounds the picture: occupied or
+	// churning surroundings can only sustain a fraction of the token capacity.
+	if x0, y0, x1, y1, ok := b.tgt.ForegroundBounds(); ok {
+		occ := b.board.Occupancy()
+		wx0, wy0, wx1, wy1 := terrainWindow(x0, y0, x1-x0, y1-y0, b.board.W, b.board.H)
+		terr := b.board.TerrainAt(wx0, wy0, wx1-wx0, wy1-wy0, occ)
+		if v := terr.Capacity(capacity); v < capacity {
+			capacity = v
+		}
 	}
-	if maxFit < minScale {
-		maxFit = minScale
-	}
-	if maxScale > maxFit {
-		maxScale = maxFit
-	}
-	best := pickScale(base, halo, capacity, maxScale)
+	best := b.scaleForCapacityLocked(capacity)
 	if math.Abs(best-cur) < 0.005 {
 		return
 	}

@@ -16,6 +16,10 @@ import (
 // single noisy pixel cannot dominate a placement decision.
 const heatTile = 20
 
+// canvasWhite is the colour of an empty canvas. White pixels never count as
+// occupied terrain because drawing white on white changes nothing.
+const canvasWhite = 0xFFFFFFFF
+
 type Board struct {
 	W, H    int
 	Version uint64 // last applied public version
@@ -137,6 +141,122 @@ func (b *Board) ResetLive() {
 	for i := range b.liveBad {
 		b.liveBad[i], b.liveOK[i] = 0, 0
 	}
+}
+
+// Terrain summarizes foreign activity in a board window. Tiles is the number of
+// heat-map cells covered; their pixel area is Tiles*heatTile².
+type Terrain struct {
+	Heat  uint64 // aggregated foreign canvas changes
+	Bad   uint64 // sonar overwrites of our correct pixels
+	Occ   uint64 // known pixels drawn in a foreign colour
+	Tiles uint64
+}
+
+// Pixels is the pixel area represented by the covered heat tiles.
+func (t Terrain) Pixels() float64 {
+	return float64(t.Tiles) * heatTile * heatTile
+}
+
+// Occupancy is the share of the window already taken by foreign artwork.
+func (t Terrain) Occupancy() float64 {
+	p := t.Pixels()
+	if p <= 0 {
+		return 0
+	}
+	return float64(t.Occ) / p
+}
+
+// Churn is how many foreign changes (and sonar overwrites) happened per pixel.
+func (t Terrain) Churn() float64 {
+	p := t.Pixels()
+	if p <= 0 {
+		return 0
+	}
+	return (float64(t.Heat) + 4*float64(t.Bad)) / p
+}
+
+// FreeFraction is the share of the window that is neither occupied by foreign
+// colours nor churning. Churn makes the remaining free area harder to hold, so
+// it discounts the free share as well.
+func (t Terrain) FreeFraction() float64 {
+	p := t.Pixels()
+	if p <= 0 {
+		return 0
+	}
+	free := p - float64(t.Occ)
+	if free < 0 {
+		free = 0
+	}
+	return (free / p) / (1 + t.Churn())
+}
+
+// Capacity maps a token-only area onto this terrain. Crowded or churning
+// terrain sustains only a fraction of what the tokens alone could hold.
+func (t Terrain) Capacity(tokenArea float64) float64 {
+	if tokenArea <= 0 {
+		return 0
+	}
+	f := t.FreeFraction()
+	if f < 0.25 {
+		f = 0.25
+	}
+	if f > 1 {
+		f = 1
+	}
+	return tokenArea * f
+}
+
+// Occupancy counts, per heat tile, the known pixels painted in a foreign
+// colour. White (the empty canvas) and our own palette do not count, so the
+// picture is judged against other players' work rather than the blank board.
+func (b *Board) Occupancy() []uint32 {
+	occ := make([]uint32, len(b.heat))
+	for i, known := range b.known {
+		if !known {
+			continue
+		}
+		c := b.bel[i]
+		if c == canvasWhite || b.ignore[c] {
+			continue
+		}
+		occ[b.heatIdx(uint32(i))]++
+	}
+	return occ
+}
+
+// TerrainAt summarizes the heat tiles overlapping a rectangle. occ is the tile
+// occupancy returned by Occupancy and may be nil while the board is unknown.
+func (b *Board) TerrainAt(x, y, w, h int, occ []uint32) Terrain {
+	var t Terrain
+	if w <= 0 || h <= 0 || b.heatW == 0 {
+		return t
+	}
+	tx0, tx1 := x/heatTile, (x+w-1)/heatTile
+	ty0, ty1 := y/heatTile, (y+h-1)/heatTile
+	if tx0 < 0 {
+		tx0 = 0
+	}
+	if ty0 < 0 {
+		ty0 = 0
+	}
+	if tx1 >= b.heatW {
+		tx1 = b.heatW - 1
+	}
+	if ty1 >= b.heatH {
+		ty1 = b.heatH - 1
+	}
+	for ty := ty0; ty <= ty1; ty++ {
+		for tx := tx0; tx <= tx1; tx++ {
+			i := ty*b.heatW + tx
+			t.Heat += uint64(b.heat[i])
+			t.Bad += uint64(b.liveBad[i])
+			if i < len(occ) {
+				t.Occ += uint64(occ[i])
+			}
+			t.Tiles++
+		}
+	}
+	return t
 }
 
 // ApplySnapshot replaces the public picture and its history layers.
