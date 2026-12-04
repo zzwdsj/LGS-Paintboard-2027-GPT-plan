@@ -128,11 +128,12 @@ type Bot struct {
 	moveStreak int
 
 	// Token-count based sizing state.
-	scale      float64
-	lastToken  time.Time
-	lastResize time.Time
-	resizes    int
-	nextResize time.Time
+	scale       float64
+	lastToken   time.Time
+	lastResize  time.Time
+	resizes     int
+	nextResize  time.Time
+	sizePending bool // the first sizing pass still has to run; hold paints back
 }
 
 const (
@@ -227,6 +228,7 @@ func New(cfg Config) *Bot {
 		b.cfg.MaxScale = b.cfg.Scale
 	}
 	b.scale = b.cfg.Scale
+	b.sizePending = cfg.Rebuild != nil && cfg.PxPerToken > 0
 	b.lastToken = time.Now()
 	b.nextResize = time.Now().Add(resizeCheckEvery)
 	b.bySlot = make(map[uint16]*Token)
@@ -887,7 +889,14 @@ func (b *Bot) maybeResize() {
 	if b.cfg.Rebuild == nil || b.cfg.PxPerToken <= 0 || b.tgt == nil || b.eng == nil {
 		return
 	}
-	if b.initialPos || b.eng.Phase() != 0 {
+	// The first pass runs once, before any paint is committed, so it may ignore
+	// the settle period and a not-yet-chosen position.
+	pending := b.sizePending
+	b.sizePending = false
+	if b.initialPos && !pending {
+		return
+	}
+	if b.eng.Phase() != 0 {
 		return
 	}
 	n := len(b.toks)
@@ -911,17 +920,13 @@ func (b *Bot) maybeResize() {
 		settle *= 2
 		minRatio = 2.0
 	}
-	if time.Since(b.lastToken) < settle {
-		// The first sizing pass may react immediately to the token count we
-		// start with, before any paint is wasted on a badly sized target.
-		if b.resizes > 0 || b.eng.PaintsOK > 0 {
-			return
-		}
+	if !pending && time.Since(b.lastToken) < settle {
+		return
 	}
 	if b.resizes >= maxResizes {
 		return
 	}
-	if b.resizes > 0 && time.Since(b.lastResize) < resizeCooldown {
+	if !pending && b.resizes > 0 && time.Since(b.lastResize) < resizeCooldown {
 		return
 	}
 	cur := b.scale
@@ -1017,7 +1022,12 @@ func (b *Bot) pump(conn *websocket.Conn) {
 			tk.BindPending = true
 		}
 	}
-	paints := b.eng.Step(now)
+	var paints []Paint
+	// Binding is harmless and can proceed; painting waits until the target has
+	// been sized for the current token count so no work lands on a wrong size.
+	if !b.sizePending {
+		paints = b.eng.Step(now)
+	}
 	if len(binds) == 0 && len(paints) == 0 {
 		return
 	}
