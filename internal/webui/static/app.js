@@ -63,8 +63,15 @@ function renderPosition(s) {
   $("#map-size").textContent = has ? `${s.img_w} × ${s.img_h}` : "–";
 
   const box = $("#board-box");
+  const canvas = $("#board-canvas");
   const bw = s.board_w || 0;
   const bh = s.board_h || 0;
+  if (bw && bh) {
+    // Keep the mini map at the board's aspect ratio even when the CSS
+    // max-height clamps it, so the marker is not stretched.
+    canvas.style.aspectRatio = `${bw} / ${bh}`;
+    canvas.style.maxWidth = `calc(340px * ${bw / bh})`;
+  }
   if (!has || !bw || !bh) {
     box.classList.add("no-pos");
   } else {
