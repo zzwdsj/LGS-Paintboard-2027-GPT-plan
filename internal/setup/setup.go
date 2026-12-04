@@ -54,8 +54,23 @@ func FetchMeta(server string) (*Meta, error) {
 
 // ClaimToken asks the server to issue a paint token for uid.
 func ClaimToken(server string, uid uint32) ([16]byte, error) {
+	return ClaimTokenWithKey(server, uid, "")
+}
+
+// ClaimTokenWithKey asks the server to issue a paint token for uid, presenting
+// the Luogu access key when the server requires one. An empty access key keeps
+// the anonymous access_mode=none behaviour.
+func ClaimTokenWithKey(server string, uid uint32, accessKey string) ([16]byte, error) {
 	var zero [16]byte
-	body := strings.NewReader(fmt.Sprintf(`{"uid":%d}`, uid))
+	reqBody := struct {
+		UID       uint32 `json:"uid"`
+		AccessKey string `json:"access_key,omitempty"`
+	}{UID: uid, AccessKey: strings.TrimSpace(accessKey)}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return zero, err
+	}
+	body := strings.NewReader(string(payload))
 	c := &http.Client{Timeout: 30 * time.Second}
 	resp, err := c.Post(strings.TrimRight(server, "/")+"/api/paint-token", "application/json", body)
 	if err != nil {
@@ -154,8 +169,36 @@ func ResolveTokens(server, uidsRaw, tokensRaw string, meta *Meta) ([][16]byte, [
 }
 
 // BuildTarget builds the target picture either from a solid rectangle or an
-// image file scaled by an integer factor.
-func BuildTarget(w, h int, path, rectRaw, colorRaw string, scale, xOff, yOff int) (*pb.Target, error) {
+// image file scaled by an integer factor. bgRaw optionally paints the rest of
+// the board as a background layer after the main target is complete. halo is
+// the width in cells of a ring painted around near-white parts of the pattern:
+// those pixels would otherwise merge with the white canvas. The ring uses the
+// background colour when one is set (so it blends away once the background is
+// painted) and falls back to black.
+func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, yOff, halo int) (*pb.Target, error) {
+	var bgCol uint32
+	hasBG := false
+	switch strings.ToLower(strings.TrimSpace(bgRaw)) {
+	case "", "none", "off":
+	default:
+		col, err := ParseColor(bgRaw)
+		if err != nil {
+			return nil, fmt.Errorf("bad -bg: %w", err)
+		}
+		bgCol, hasBG = col, true
+	}
+	withBackground := func(fg func(x, y int) (uint32, bool)) *pb.Target {
+		if !hasBG {
+			return pb.BuildTarget(w, h, fg)
+		}
+		bg := func(x, y int) (uint32, bool) {
+			if _, ok := fg(x, y); ok {
+				return 0, false
+			}
+			return bgCol, true
+		}
+		return pb.BuildLayeredTarget(w, h, fg, bg)
+	}
 	if rectRaw != "" {
 		var x, y, rw, rh int
 		if _, err := fmt.Sscanf(rectRaw, "%d,%d,%d,%d", &x, &y, &rw, &rh); err != nil {
@@ -165,12 +208,14 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw string, scale, xOff, yOff int
 		if err != nil {
 			return nil, err
 		}
-		return pb.BuildTarget(w, h, func(px, py int) (uint32, bool) {
+		t := withBackground(func(px, py int) (uint32, bool) {
 			if px >= x && px < x+rw && py >= y && py < y+rh {
 				return col, true
 			}
 			return 0, false
-		}), nil
+		})
+		t.SrcW, t.SrcH, t.OffX, t.OffY = rw, rh, x, y
+		return t, nil
 	}
 	if path == "" {
 		return nil, errors.New("provide -target <image> or -rect x,y,w,h")
@@ -221,10 +266,78 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw string, scale, xOff, yOff int
 			}
 		}
 	}
-	return pb.BuildTarget(w, h, func(px, py int) (uint32, bool) {
+	haloCol := pb.RGBA(0, 0, 0)
+	if hasBG && !isNearWhite(bgCol) {
+		haloCol = bgCol
+	}
+	addHalo(grid, mask, w, h, halo, haloCol)
+	t := withBackground(func(px, py int) (uint32, bool) {
 		i := py*w + px
 		return grid[i], mask[i]
-	}), nil
+	})
+	t.SrcW, t.SrcH, t.OffX, t.OffY = b.Dx(), b.Dy(), xOff, yOff
+	return t, nil
+}
+
+// addHalo covers cells within halo cells of a near-white pattern pixel with
+// col. A white pattern would otherwise merge into the white canvas, so only
+// near-white pattern pixels need the ring; coloured patterns are visible on
+// their own and get no halo.
+func addHalo(grid []uint32, mask []bool, w, h, halo int, col uint32) {
+	if halo <= 0 {
+		return
+	}
+	light := make([]bool, len(grid))
+	anyLight := false
+	for i, ok := range mask {
+		if ok && isNearWhite(grid[i]) {
+			light[i] = true
+			anyLight = true
+		}
+	}
+	if !anyLight {
+		return
+	}
+	ring := make([]int, 0, 1024)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			i := y*w + x
+			if mask[i] {
+				continue
+			}
+			found := false
+			for dy := -halo; dy <= halo && !found; dy++ {
+				ny := y + dy
+				if ny < 0 || ny >= h {
+					continue
+				}
+				for dx := -halo; dx <= halo; dx++ {
+					nx := x + dx
+					if nx < 0 || nx >= w {
+						continue
+					}
+					if light[ny*w+nx] {
+						found = true
+						break
+					}
+				}
+			}
+			if found {
+				ring = append(ring, i)
+			}
+		}
+	}
+	for _, i := range ring {
+		grid[i] = col
+		mask[i] = true
+	}
+}
+
+// isNearWhite reports whether a packed colour is close enough to white to
+// disappear into the default white canvas.
+func isNearWhite(col uint32) bool {
+	const t = 0xe0
+	return col&0xff >= t && (col>>8)&0xff >= t && (col>>16)&0xff >= t
 }
 
 // ParseColor converts "#rrggbb" to a protocol colour.
@@ -263,6 +376,16 @@ func EnvBool(k string, def bool) bool {
 	if v := os.Getenv(k); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			return b
+		}
+	}
+	return def
+}
+
+// EnvFloat is Env for floats.
+func EnvFloat(k string, def float64) float64 {
+	if v := os.Getenv(k); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
 		}
 	}
 	return def

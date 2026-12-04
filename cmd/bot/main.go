@@ -30,9 +30,11 @@ func run() error {
 		target   = flag.String("target", setup.Env("PB_TARGET", ""), "target image (png/jpeg/gif)")
 		rectRaw  = flag.String("rect", setup.Env("PB_RECT", ""), `solid rectangle test target "x,y,w,h"`)
 		colorRaw = flag.String("color", setup.Env("PB_COLOR", "#000000"), "colour for -rect")
+		bgRaw    = flag.String("bg", setup.Env("PB_BG", ""), "background colour painted after the target (empty/none disables)")
 		scale    = flag.Int("scale", setup.EnvInt("PB_SCALE", 1), "integer upscale factor for -target")
 		offX     = flag.Int("x", setup.EnvInt("PB_X", -1), "target x offset (-1 = centre)")
 		offY     = flag.Int("y", setup.EnvInt("PB_Y", -1), "target y offset (-1 = centre)")
+		halo     = flag.Int("halo", setup.EnvInt("PB_HALO", 1), "black outline width in cells around the target pattern (0 = none)")
 		public   = flag.Bool("public", setup.EnvBool("PB_PUBLIC", true), "subscribe to the public board stream")
 		dur      = flag.Duration("duration", setup.EnvDuration("PB_DURATION", 0), "run time (0 = forever)")
 		debug    = flag.Bool("debug", setup.EnvBool("PB_DEBUG", false), "log every paint, result, brush and sonar")
@@ -53,7 +55,7 @@ func run() error {
 	w, h := meta.Board.Width, meta.Board.Height
 	fmt.Printf("board %dx%d, access_mode=%s\n", w, h, meta.Issuance.AccessMode)
 
-	tgt, err := setup.BuildTarget(w, h, *target, *rectRaw, *colorRaw, *scale, *offX, *offY)
+	tgt, err := setup.BuildTarget(w, h, *target, *rectRaw, *colorRaw, *bgRaw, *scale, *offX, *offY, *halo)
 	if err != nil {
 		return err
 	}

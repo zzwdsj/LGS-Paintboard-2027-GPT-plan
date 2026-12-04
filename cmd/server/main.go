@@ -36,9 +36,16 @@ func run() error {
 		target   = flag.String("target", setup.Env("PB_TARGET", ""), "target image (png/jpeg/gif)")
 		rectRaw  = flag.String("rect", setup.Env("PB_RECT", ""), `solid rectangle test target "x,y,w,h"`)
 		colorRaw = flag.String("color", setup.Env("PB_COLOR", "#000000"), "colour for -rect")
+		bgRaw    = flag.String("bg", setup.Env("PB_BG", "#000000"), "background colour painted after the target (empty/none disables)")
 		scale    = flag.Int("scale", setup.EnvInt("PB_SCALE", 1), "integer upscale factor for -target")
-		offX     = flag.Int("x", setup.EnvInt("PB_X", -1), "target x offset (-1 = centre)")
-		offY     = flag.Int("y", setup.EnvInt("PB_Y", -1), "target y offset (-1 = centre)")
+		offX     = flag.Int("x", setup.EnvInt("PB_X", -1), "target x offset (-1 = centre, auto when both x/y are -1)")
+		offY     = flag.Int("y", setup.EnvInt("PB_Y", -1), "target y offset (-1 = centre, auto when both x/y are -1)")
+		move     = flag.Duration("move", setup.EnvDuration("PB_MOVE", 180*time.Second), "auto relocation check interval (0 = stay put)")
+		moveBad  = flag.Float64("move-bad", setup.EnvFloat("PB_MOVE_BAD", 0.5), "overwrite ratio that triggers auto relocation")
+		moveStep = flag.Int("move-step", setup.EnvInt("PB_MOVE_STEP", 20), "auto placement search grid step in pixels")
+		pxToken  = flag.Int("px-per-token", setup.EnvInt("PB_PX_PER_TOKEN", 85), "foreground pixels one token should hold (0 = fixed scale)")
+		maxScale = flag.Int("max-scale", setup.EnvInt("PB_MAX_SCALE", 4), "upper bound for the automatic scale")
+		halo     = flag.Int("halo", setup.EnvInt("PB_HALO", 1), "ring width in cells around near-white pattern pixels (0 = none; uses the background colour when set)")
 		public   = flag.Bool("public", setup.EnvBool("PB_PUBLIC", true), "subscribe to the public board stream")
 		maxToks  = flag.Int("max-tokens", setup.EnvInt("PB_MAX_TOKENS", 0), "max tokens to register for painting (0 = unlimited)")
 		dur      = flag.Duration("duration", setup.EnvDuration("PB_DURATION", 0), "bot run time (0 = forever)")
@@ -58,7 +65,17 @@ func run() error {
 	}
 	w, h := meta.Board.Width, meta.Board.Height
 
-	tgt, err := setup.BuildTarget(w, h, *target, *rectRaw, *colorRaw, *scale, *offX, *offY)
+	// With no explicit offset the picture picks its own position: the initial
+	// placement and later relocations are driven by the canvas heat map plus
+	// live token sonar observations. Image targets can also be re-sized to fit
+	// the number of tokens currently available.
+	autoPlace := strings.TrimSpace(*target) != "" && *offX < 0 && *offY < 0 && *move > 0
+	sizing := strings.TrimSpace(*target) != "" && *rectRaw == "" && *pxToken > 0
+	startX, startY := *offX, *offY
+	if autoPlace {
+		startX, startY = 0, 0
+	}
+	tgt, err := setup.BuildTarget(w, h, *target, *rectRaw, *colorRaw, *bgRaw, *scale, startX, startY, *halo)
 	if err != nil {
 		return err
 	}
@@ -83,7 +100,7 @@ func run() error {
 		return err
 	}
 
-	bot := pb.New(pb.Config{
+	cfg := pb.Config{
 		Server:    *server,
 		Tokens:    secrets,
 		UIDs:      uidList,
@@ -96,12 +113,28 @@ func run() error {
 		OnBind:    store.OnBind,
 		OnPaint:   store.OnPaint,
 		OnStats:   store.SetStats,
-	})
+	}
+	if autoPlace || sizing {
+		cfg.Rebuild = func(scale, x, y int) (*pb.Target, error) {
+			return setup.BuildTarget(w, h, *target, *rectRaw, *colorRaw, *bgRaw, scale, x, y, *halo)
+		}
+		cfg.Scale = *scale
+		cfg.MaxScale = *maxScale
+	}
+	if autoPlace {
+		cfg.MoveEvery = *move
+		cfg.MoveBadRatio = *moveBad
+		cfg.MoveStep = *moveStep
+	}
+	if sizing {
+		cfg.PxPerToken = *pxToken
+	}
+	bot := pb.New(cfg)
 	for _, t := range store.Persisted() {
 		bot.AddToken(t)
 	}
 
-	srv, err := webui.NewServer(store, bot, logger)
+	srv, err := webui.NewServer(store, bot, logger, *server)
 	if err != nil {
 		return err
 	}
