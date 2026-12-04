@@ -140,24 +140,32 @@ func TestRulesRegimeAndCapacity(t *testing.T) {
 }
 
 func TestPickScaleMatchesTokenCount(t *testing.T) {
-	const base = 9002 // foreground pixels of the logo at scale 1
+	const (
+		base = 9002 // logo pixels at scale 1, without the halo
+		halo = 1530 // halo pixels at scale 1 (10532 total)
+	)
 	cases := []struct {
 		tokens int
 		want   float64
 	}{
 		{1, 0.1},   // clamped to the minimum scale
-		{5, 0.22},  // fewer tokens than source pixels: shrink below 1
-		{50, 0.69}, // far too few tokens for the full-size logo
-		{106, 1},   // exactly the current setup
-		{300, 1.68},
-		{1200, 3.37},
+		{5, 0.15},  // fewer tokens than source pixels: shrink below 1
+		{50, 0.61}, // far too few tokens for the full-size logo
+		{106, 0.92},
+		{300, 1.6},
+		{1200, 3.28},
 		{2500, 4}, // capped by maxScale
 	}
 	for _, c := range cases {
-		got := pickScale(base, float64(c.tokens*85), 4)
+		got := pickScale(base, halo, float64(c.tokens*85), 4)
 		if math.Abs(got-c.want) > 0.011 {
 			t.Errorf("%d tokens: scale = %.2f, want %.2f", c.tokens, got, c.want)
 		}
+	}
+	// The halo grows linearly, so counting it must size the picture below the
+	// pure area estimate at the same capacity.
+	if got, plain := pickScale(base, halo, 4250, 4), math.Sqrt(4250.0/base); got >= plain {
+		t.Fatalf("halo-aware scale %.2f is not below the area-only %.2f", got, plain)
 	}
 }
 

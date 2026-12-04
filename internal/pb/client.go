@@ -856,15 +856,22 @@ func (b *Bot) foregroundProgressLocked() (done, total int) {
 	return done, end
 }
 
-// pickScale returns the scale whose foreground pixel count best matches the
-// token capacity. Unlike an integer upscale it may fall below 1 when there are
-// not enough tokens for the source image. The caller applies a deadband so a
-// small change never triggers a rebuild.
-func pickScale(baseFg, capacity, maxScale float64) float64 {
+// pickScale returns the scale whose painted foreground best matches the token
+// capacity. The pattern area grows with scale² while the halo ring only grows
+// with scale, so the exact fit solves base·s² + halo·s = capacity. Counting the
+// halo keeps the picture inside the token budget; ignoring it overshoots the
+// budget by the ring's share, so every refresh is slower than configured.
+// Unlike an integer upscale it may fall below 1 when there are not enough
+// tokens for the source image. The caller applies a deadband so a small change
+// never triggers a rebuild.
+func pickScale(baseFg, haloFg, capacity, maxScale float64) float64 {
 	if baseFg <= 0 || capacity <= 0 || maxScale <= 0 {
 		return 1
 	}
 	s := math.Sqrt(capacity / baseFg)
+	if haloFg > 0 {
+		s = (-haloFg + math.Sqrt(haloFg*haloFg+4*baseFg*capacity)) / (2 * baseFg)
+	}
 	if s < minScale {
 		s = minScale
 	}
@@ -941,6 +948,12 @@ func (b *Bot) maybeResize() {
 	if base <= 0 {
 		base = float64(fgCur) / (cur * cur) // fall back for hand-built targets
 	}
+	// The halo contributes fgCur - base·cur² pixels, i.e. halo·cur at this
+	// scale. Estimate the scale-1 halo so pickScale can fit the full budget.
+	halo := (float64(fgCur) - base*cur*cur) / cur
+	if halo < 0 {
+		halo = 0
+	}
 	capacity := float64(n) * float64(pxPerToken)
 	maxScale := b.cfg.MaxScale
 	if maxScale < cur {
@@ -956,7 +969,7 @@ func (b *Bot) maybeResize() {
 	if maxScale > maxFit {
 		maxScale = maxFit
 	}
-	best := pickScale(base, capacity, maxScale)
+	best := pickScale(base, halo, capacity, maxScale)
 	if math.Abs(best-cur) < 0.005 {
 		return
 	}
