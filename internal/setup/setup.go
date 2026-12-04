@@ -301,12 +301,34 @@ func BuildTargetWithCaption(w, h int, path, rectRaw, colorRaw, bgRaw string, sca
 	}
 	addHalo(grid, mask, w, h, halo, haloCol)
 	x0, y0, x1, y1, ok := maskBounds(mask, w, h)
+	var capX0, capY0, capX1, capY1 int
 	if ok && caption != "" {
-		drawCaption(grid, mask, w, h, x0, y0, x1, y1, caption)
+		cx0, cy0, cx1, cy1, drawn := drawCaption(grid, mask, w, h, x0, y0, x1, y1, caption)
 		// The caption is white like the badge, so it needs the same dark ring to
 		// be visible on the white canvas before the plate is painted.
 		addHalo(grid, mask, w, h, halo, haloCol)
 		x0, y0, x1, y1, _ = maskBounds(mask, w, h)
+		if drawn {
+			// Widen the box by the halo ring so the scheduler also keeps the
+			// outline that makes the white glyphs visible.
+			pad := halo
+			if pad < 0 {
+				pad = 0
+			}
+			capX0, capY0, capX1, capY1 = cx0-pad, cy0-pad, cx1+pad, cy1+pad
+			if capX0 < 0 {
+				capX0 = 0
+			}
+			if capY0 < 0 {
+				capY0 = 0
+			}
+			if capX1 > w {
+				capX1 = w
+			}
+			if capY1 > h {
+				capY1 = h
+			}
+		}
 	}
 	withBackground := func() *pb.Target {
 		fg := func(px, py int) (uint32, bool) {
@@ -334,6 +356,7 @@ func BuildTargetWithCaption(w, h int, path, rectRaw, colorRaw, bgRaw string, sca
 	t := withBackground()
 	t.SrcW, t.SrcH, t.OffX, t.OffY = srcW, srcH, offX, offY
 	t.BasePx = basePx
+	t.CaptionX0, t.CaptionY0, t.CaptionX1, t.CaptionY1 = capX0, capY0, capX1, capY1
 	return t, nil
 }
 
@@ -386,24 +409,24 @@ var captionGlyphs = map[rune][5]string{
 	'c': {".##", "#..", "#..", "#..", ".##"},
 }
 
-// drawCaption renders text as white cells below the figure box. The font scales
-// with the figure (one font pixel becomes a small run of board cells), so the
-// line keeps its proportion to the badge at every size and grows with it. The
-// black plate is derived from the painted cells afterwards, so the caption
-// always sits on it.
-func drawCaption(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text string) {
+// drawCaption renders text as white cells below the figure box and returns the
+// text box (exclusive right/bottom edge). The font scales with the figure (one
+// font pixel becomes a small run of board cells), so the line keeps its
+// proportion to the badge at every size and grows with it. The black plate is
+// derived from the painted cells afterwards, so the caption always sits on it.
+func drawCaption(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text string) (int, int, int, int, bool) {
 	text = strings.TrimSpace(text)
 	if text == "" || x1 <= x0 || y1 <= y0 {
-		return
+		return 0, 0, 0, 0, false
 	}
 	runes := []rune(text)
 	cols := len(runes)*4 - 1 // 3 glyph columns plus one blank between glyphs
 	if cols <= 0 {
-		return
+		return 0, 0, 0, 0, false
 	}
 	figW := x1 - x0
 	if cols > w {
-		return // not even a single-cell font fits on the board
+		return 0, 0, 0, 0, false // not even a single-cell font fits on the board
 	}
 	// One glyph pixel is sized so the whole line is about as wide as the badge,
 	// which makes the caption shrink and grow together with the picture. For a
@@ -417,7 +440,7 @@ func drawCaption(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text stri
 		cell = lim
 	}
 	if cell < 1 {
-		return
+		return 0, 0, 0, 0, false
 	}
 	textW, textH := cols*cell, 5*cell
 	gap := cell
@@ -433,7 +456,7 @@ func drawCaption(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text stri
 	}
 	ty := y1 + gap
 	if ty+textH > h {
-		return // no room below the figure
+		return 0, 0, 0, 0, false // no room below the figure
 	}
 	white := pb.RGBA(255, 255, 255)
 	pen := tx

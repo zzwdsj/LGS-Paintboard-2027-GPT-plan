@@ -423,6 +423,22 @@ type Target struct {
 	// Automatic sizing compares it with the token capacity so a thick halo at
 	// a small scale cannot skew the estimate.
 	BasePx int
+
+	// CaptionX0/CaptionY0/CaptionX1/CaptionY1 bound the optional caption under
+	// the figure (exclusive right/bottom edge). An empty box means the target
+	// has no caption. The scheduler reserves a small crew for the caption so the
+	// line stays readable while most tokens move on to the background.
+	CaptionX0, CaptionY0, CaptionX1, CaptionY1 int
+}
+
+// HasCaption reports whether the target carries a caption under the figure.
+func (t *Target) HasCaption() bool {
+	return t.CaptionX1 > t.CaptionX0 && t.CaptionY1 > t.CaptionY0
+}
+
+// InCaption reports whether a board cell belongs to the caption box.
+func (t *Target) InCaption(x, y int) bool {
+	return t.HasCaption() && x >= t.CaptionX0 && x < t.CaptionX1 && y >= t.CaptionY0 && y < t.CaptionY1
 }
 
 // Len returns the number of target pixels.
