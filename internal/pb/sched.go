@@ -26,6 +26,11 @@ type Token struct {
 	// ring right around the logo instead of a single token owning it.
 	ChunkBlock, ChunkStride int
 	LayerStart, LayerEnd    int // the layer this token is allowed to repair globally
+
+	// CaptionCrew marks a token reserved for the caption line under the figure.
+	// A dedicated crew keeps the text readable while the rest of the tokens move
+	// on to other work.
+	CaptionCrew bool
 }
 
 // chunkIter walks a token's chunk. A contiguous chunk is one range; a block
@@ -125,6 +130,9 @@ type Engine struct {
 	posReg   []int16 // foreground position -> tile index
 	damaged  []bool  // tile lost enough pixels to hurt the picture
 	score    float64 // visual score cached by refreshDamage
+
+	capList []int32 // foreground positions that belong to the caption line
+	capMark []bool  // foreground position -> belongs to the caption
 }
 
 // NewEngine assigns equal chunks to the tokens.
@@ -146,6 +154,7 @@ func NewEngine(t *Target, b *Board, tokens []*Token, rules *Rules) *Engine {
 func (e *Engine) buildRegions() {
 	e.regStart, e.regN, e.regW, e.regBad = nil, nil, nil, nil
 	e.regPos, e.regOrder, e.posReg, e.damaged = nil, nil, nil, nil
+	e.capList, e.capMark = nil, nil
 	fgN := e.T.ForegroundCount()
 	if fgN == 0 {
 		return
@@ -158,6 +167,20 @@ func (e *Engine) buildRegions() {
 	tile := (span + regionGridMax - 1) / regionGridMax
 	if tile < 4 {
 		tile = 4
+	}
+	// Record which foreground pixels form the caption before grouping tiles, so
+	// the caption crew can work on exactly those cells and everyone else can skip
+	// them.
+	e.capMark = make([]bool, fgN)
+	if e.T.HasCaption() {
+		for pos := 0; pos < fgN; pos++ {
+			idx := e.T.Idx[pos]
+			x, y := int(idx)%e.T.W, int(idx)/e.T.W
+			if e.T.InCaption(x, y) {
+				e.capMark[pos] = true
+				e.capList = append(e.capList, int32(pos))
+			}
+		}
 	}
 	cols := (x1 - x0 + tile - 1) / tile
 	rows := (y1 - y0 + tile - 1) / tile
@@ -318,6 +341,9 @@ func (e *Engine) repairDamaged(tk *Token, nowUs uint64) (int32, bool) {
 		n := e.regN[r]
 		for _, p := range e.regPos[e.regStart[r] : e.regStart[r]+n] {
 			pos := int(p)
+			if e.inCaption(pos) {
+				continue // left to the caption crew
+			}
 			idx := e.T.Idx[pos]
 			if e.pendingUntil[idx] > nowUs {
 				continue
@@ -346,19 +372,52 @@ func (e *Engine) layered() bool {
 	return e.T.PhaseEnd > 0 && e.T.PhaseEnd < e.T.Len()
 }
 
+// captionCrewSize returns how many tokens are reserved for the caption line.
+// The crew stays small so the figure and background keep almost every token.
+func (e *Engine) captionCrewSize(n int) int {
+	if n < 2 || e.T == nil || !e.T.HasCaption() || len(e.capList) == 0 {
+		return 0
+	}
+	c := n / 20
+	if c < 1 {
+		c = 1
+	}
+	if c > 3 {
+		c = 3
+	}
+	if c > n-1 {
+		c = n - 1
+	}
+	return c
+}
+
 // Repartition slices both layers across the tokens: the first fgTokens work on
-// the logo, the rest on the background.
+// the logo, the rest on the background. A few of the foreground tokens are
+// reserved for the caption line when the target has one.
 func (e *Engine) Repartition() {
 	n := len(e.Tokens)
 	if n == 0 {
 		return
 	}
+	for _, tk := range e.Tokens {
+		tk.CaptionCrew = false
+	}
 	fgN := e.T.ForegroundCount()
+	crew := e.captionCrewSize(n)
 	if !e.layered() {
 		e.fgTokens = n
+		conv := n - crew
 		for i, tk := range e.Tokens {
-			tk.ChunkStart = i * fgN / n
-			tk.ChunkEnd = (i + 1) * fgN / n
+			if i < crew {
+				tk.CaptionCrew = true
+				tk.ChunkStart, tk.ChunkEnd = 0, fgN
+				tk.ChunkBlock, tk.ChunkStride = 0, 0
+				tk.LayerStart, tk.LayerEnd = 0, fgN
+				continue
+			}
+			k := i - crew
+			tk.ChunkStart = k * fgN / conv
+			tk.ChunkEnd = (k + 1) * fgN / conv
 			tk.ChunkBlock, tk.ChunkStride = 0, 0
 			tk.LayerStart, tk.LayerEnd = 0, fgN
 		}
@@ -367,6 +426,9 @@ func (e *Engine) Repartition() {
 	fq := e.fgTokens
 	if fq < 0 {
 		fq = 0
+	}
+	if crew > 0 && fq < crew+1 && fq < n {
+		fq = crew + 1 // the figure always keeps at least one token
 	}
 	if fq > n {
 		fq = n
@@ -386,10 +448,22 @@ func (e *Engine) Repartition() {
 			bgBlock = 1
 		}
 	}
+	conv := fq - crew
 	for i, tk := range e.Tokens {
+		if i < crew {
+			tk.CaptionCrew = true
+			tk.ChunkStart, tk.ChunkEnd = 0, fgN
+			tk.ChunkBlock, tk.ChunkStride = 0, 0
+			tk.LayerStart, tk.LayerEnd = 0, fgN
+			continue
+		}
 		if i < fq {
-			tk.ChunkStart = i * fgN / fq
-			tk.ChunkEnd = (i + 1) * fgN / fq
+			k := i - crew
+			if conv < 1 {
+				conv = 1
+			}
+			tk.ChunkStart = k * fgN / conv
+			tk.ChunkEnd = (k + 1) * fgN / conv
 			tk.ChunkBlock, tk.ChunkStride = 0, 0
 			tk.LayerStart, tk.LayerEnd = 0, fgN
 			continue
@@ -479,6 +553,9 @@ func (e *Engine) desiredFGTokens() int {
 func (e *Engine) refreshQuota() {
 	e.refreshDamage()
 	q := e.desiredFGTokens()
+	if crew := e.captionCrewSize(len(e.Tokens)); crew > 0 && q < len(e.Tokens) && q <= crew {
+		q = crew + 1 // never starve the figure for the caption
+	}
 	if q == e.fgTokens && len(e.Tokens) == e.lastN {
 		return
 	}
@@ -579,11 +656,17 @@ func (e *Engine) Step(nowUs uint64) []Paint {
 // choose picks the next pixel for a token: the closest missing pixel in its own
 // chunk, then the globally cheapest known-wrong pixel in its layer.
 func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
+	if tk.CaptionCrew {
+		return e.chooseCaption(tk, nowUs)
+	}
 	it := tk.chunkIter()
 	if tk.HasBrush {
 		bestPos := int32(-1)
 		bestDist := 0
 		for pos, ok := it.next(); ok; pos, ok = it.next() {
+			if e.inCaption(pos) {
+				continue
+			}
 			idx := e.T.Idx[pos]
 			if e.pendingUntil[idx] > nowUs {
 				continue
@@ -601,6 +684,9 @@ func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
 		}
 	} else {
 		for pos, ok := it.next(); ok; pos, ok = it.next() {
+			if e.inCaption(pos) {
+				continue
+			}
 			idx := e.T.Idx[pos]
 			if e.pendingUntil[idx] > nowUs {
 				continue
@@ -629,6 +715,9 @@ func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
 		}
 	}
 	for pos := start; pos < end; pos++ {
+		if e.inCaption(pos) {
+			continue // the caption crew owns these cells
+		}
 		idx := e.T.Idx[pos]
 		if e.pendingUntil[idx] > nowUs {
 			continue
@@ -650,6 +739,41 @@ func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
 		return -1, false
 	}
 	return bestPos, true
+}
+
+// inCaption reports whether a foreground position belongs to the caption line.
+// Positions past the foreground (background layer) are never caption cells.
+func (e *Engine) inCaption(pos int) bool {
+	return pos >= 0 && pos < len(e.capMark) && e.capMark[pos]
+}
+
+// chooseCaption picks the closest caption cell that still needs a stroke. The
+// crew never wanders into the logo or background, so the line stays readable
+// while the other tokens are busy elsewhere.
+func (e *Engine) chooseCaption(tk *Token, nowUs uint64) (int32, bool) {
+	bestPos := int32(-1)
+	bestDist := 0
+	for _, p := range e.capList {
+		pos := int(p)
+		if pos < 0 || pos >= len(e.T.Idx) {
+			continue
+		}
+		idx := e.T.Idx[pos]
+		if e.pendingUntil[idx] > nowUs {
+			continue
+		}
+		if !e.needsPixel(pos) {
+			continue
+		}
+		if !tk.HasBrush {
+			return int32(pos), true
+		}
+		d := manhattan(tk.BrushIdx, idx, e.T.W)
+		if bestPos < 0 || d < bestDist {
+			bestPos, bestDist = int32(pos), d
+		}
+	}
+	return bestPos, bestPos >= 0
 }
 
 // needsPixel reports whether pos still needs a stroke. A pixel that already

@@ -501,3 +501,72 @@ func TestRepairPrefersHeavierDamagedRegion(t *testing.T) {
 			got, e.regW[got], heavy, e.regW[heavy])
 	}
 }
+
+// TestCaptionCrewOwnsCaption checks that a target with a caption under the
+// figure keeps a small crew on those cells while the other tokens ignore them.
+func TestCaptionCrewOwnsCaption(t *testing.T) {
+	const w, h = 16, 12
+	col := RGBA(10, 20, 30)
+	white := RGBA(255, 255, 255)
+	const capY = 9
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) {
+			if y < 8 {
+				return col, true
+			}
+			if y == capY && x >= 2 && x < 14 {
+				return white, true
+			}
+			return 0, false
+		},
+		func(x, y int) (uint32, bool) {
+			if y < 8 || (y == capY && x >= 2 && x < 14) {
+				return 0, false
+			}
+			return 0, true
+		})
+	tgt.CaptionX0, tgt.CaptionY0, tgt.CaptionX1, tgt.CaptionY1 = 2, capY, 14, capY+1
+	b := NewBoard(w, h)
+	var tokens []*Token
+	for i := 0; i < 12; i++ {
+		tokens = append(tokens, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, b, tokens, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+
+	crew := 0
+	for _, tk := range tokens {
+		if tk.CaptionCrew {
+			crew++
+		}
+	}
+	if crew != 1 {
+		t.Fatalf("caption crew = %d, want 1 for 12 tokens", crew)
+	}
+
+	// Everything except the caption is already correct.
+	for pos := 0; pos < tgt.Len(); pos++ {
+		if pos < tgt.PhaseEnd && e.capMark[pos] {
+			continue
+		}
+		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
+	}
+	for _, tk := range tokens {
+		pos, ok := e.choose(tk, 10_000)
+		if !ok {
+			if tk.CaptionCrew {
+				t.Fatal("caption token found nothing to paint")
+			}
+			continue
+		}
+		idx := tgt.Idx[pos]
+		if tk.CaptionCrew {
+			if !tgt.InCaption(int(idx)%w, int(idx)/w) {
+				t.Fatalf("caption token chose idx %d, want a caption cell", idx)
+			}
+			continue
+		}
+		if tgt.InCaption(int(idx)%w, int(idx)/w) {
+			t.Fatalf("regular token %d trespassed into the caption", tk.Slot)
+		}
+	}
+}

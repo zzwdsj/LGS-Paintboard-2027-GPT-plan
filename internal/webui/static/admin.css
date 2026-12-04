@@ -230,6 +230,16 @@ main { padding: 28px 0 60px; }
 
 .table-wrap { overflow-x: auto; border-top: 1px solid var(--line); }
 
+/* Long token lists live in their own scroll window so the page does not grow a
+   screenful of rows between the other tools. */
+.table-wrap.scroll { max-height: 420px; overflow-y: auto; }
+.table-wrap.scroll thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+}
+
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th {
   text-align: left;
