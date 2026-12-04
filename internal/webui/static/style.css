@@ -255,6 +255,35 @@ a:hover { text-decoration: underline; }
   max-width: 70ch;
 }
 
+/* Prominent shortcut to the Access Key application site. */
+.key-cta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin: 14px 0 18px;
+  padding: 13px 16px;
+  border: 1px solid #c7d7fe;
+  border-left: 4px solid var(--accent);
+  background: #f2f6ff;
+  color: var(--text);
+  transition: background 0.15s, border-color 0.15s;
+}
+.key-cta:hover {
+  background: #e9f0ff;
+  border-color: #a9c1fb;
+  border-left-color: var(--accent-hover);
+}
+.key-cta strong {
+  color: var(--accent);
+  font-size: 15px;
+  font-weight: 650;
+}
+.key-cta span {
+  color: var(--muted);
+  font-size: 13px;
+}
+
 .field-label {
   display: block;
   font-size: 12px;
