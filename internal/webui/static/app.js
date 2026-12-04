@@ -52,7 +52,40 @@ async function loadStats() {
     $("#stat-ok").textContent = s.paints_ok.toLocaleString("zh-CN");
     $("#stat-version").textContent = s.version ? s.version.toLocaleString("zh-CN") : "–";
     $("#stat-target").textContent = (s.target_px || 0).toLocaleString("zh-CN");
+    renderPosition(s);
   } catch (_) { /* ignore */ }
+}
+
+function renderPosition(s) {
+  const has = s.img_w > 0 && s.img_h > 0;
+  $("#stat-pos").textContent = has ? `${s.pos_x}, ${s.pos_y}` : "–";
+  $("#map-origin").textContent = has ? `${s.pos_x}, ${s.pos_y}` : "–";
+  $("#map-size").textContent = has ? `${s.img_w} × ${s.img_h}` : "–";
+
+  const box = $("#board-box");
+  const bw = s.board_w || 0;
+  const bh = s.board_h || 0;
+  if (!has || !bw || !bh) {
+    box.classList.add("no-pos");
+  } else {
+    box.classList.remove("no-pos");
+    box.style.left = `${(s.pos_x / bw) * 100}%`;
+    box.style.top = `${(s.pos_y / bh) * 100}%`;
+    box.style.width = `${(s.img_w / bw) * 100}%`;
+    box.style.height = `${(s.img_h / bh) * 100}%`;
+  }
+
+  if (s.fg_total > 0) {
+    const pct = Math.min(100, Math.round((s.fg_done / s.fg_total) * 100));
+    $("#map-progress").textContent = `${pct}%`;
+    $("#board-map-hint").textContent =
+      `前景 ${s.fg_done.toLocaleString("zh-CN")} / ${s.fg_total.toLocaleString("zh-CN")} 像素已完成` +
+      (bw ? ` · 画板 ${bw}×${bh}` : "");
+  } else {
+    $("#map-progress").textContent = "–";
+    $("#board-map-hint").textContent = bw ? `画板 ${bw}×${bh}，等待前景数据…` : "正在等待机器人上报位置…";
+  }
+  $("#map-layer").textContent = s.layer === 1 ? "背景层" : "前景层";
 }
 
 loadStats();

@@ -50,6 +50,7 @@ func run() error {
 		maxToks  = flag.Int("max-tokens", setup.EnvInt("PB_MAX_TOKENS", 0), "max tokens to register for painting (0 = unlimited)")
 		dur      = flag.Duration("duration", setup.EnvDuration("PB_DURATION", 0), "bot run time (0 = forever)")
 		debug    = flag.Bool("debug", setup.EnvBool("PB_DEBUG", false), "log every paint, result, brush and sonar")
+		adminPwd = flag.String("admin-password", setup.Env("PB_ADMIN_PASSWORD", ""), "admin page password (empty = generate one on first start)")
 	)
 	flag.Parse()
 	if len(flag.Args()) > 0 {
@@ -133,8 +134,13 @@ func run() error {
 	for _, t := range store.Persisted() {
 		bot.AddToken(t)
 	}
+	// A policy saved from the admin page wins over the command-line defaults, so
+	// tuning survives a restart.
+	if p, ok := store.LoadPolicy(); ok {
+		bot.SetPolicy(p)
+	}
 
-	srv, err := webui.NewServer(store, bot, logger, *server)
+	srv, err := webui.NewServer(store, bot, logger, *server, strings.TrimSpace(*adminPwd))
 	if err != nil {
 		return err
 	}

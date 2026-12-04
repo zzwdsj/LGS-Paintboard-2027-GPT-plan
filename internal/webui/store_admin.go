@@ -1,0 +1,136 @@
+package webui
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+
+	"paintboard/internal/pb"
+)
+
+// DataDir returns the directory the store persists to.
+func (s *Store) DataDir() string { return s.dir }
+
+// TokenCount reports how many tokens are stored.
+func (s *Store) TokenCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.order)
+}
+
+// TokenSummary is the admin view of one stored token.
+type TokenSummary struct {
+	ID      string `json:"id"`
+	Masked  string `json:"masked"`
+	Status  string `json:"status"`
+	Added   int64  `json:"added"`
+	Entries int    `json:"entries"`
+}
+
+// Tokens returns every stored token, oldest first.
+func (s *Store) Tokens() []TokenSummary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]TokenSummary, 0, len(s.order))
+	for _, id := range s.order {
+		st := s.byID[id]
+		out = append(out, TokenSummary{
+			ID:      st.ID,
+			Masked:  Masked(st.Secret),
+			Status:  st.Status,
+			Added:   st.Added.UnixMilli(),
+			Entries: len(st.Entries),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Added < out[j].Added })
+	return out
+}
+
+// DeleteToken removes a token from the registry and its persisted log. The
+// token's secret is returned so the caller can also drop it from the bot.
+func (s *Store) DeleteToken(id string) ([16]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.byID[id]
+	if !ok {
+		return [16]byte{}, false
+	}
+	delete(s.byID, id)
+	delete(s.byKey, st.Secret)
+	delete(s.dirty, id)
+	for i, v := range s.order {
+		if v == id {
+			s.order = append(s.order[:i], s.order[i+1:]...)
+			break
+		}
+	}
+	s.persistRegistryLocked()
+	os.Remove(s.logsPath(id))
+	return st.Secret, true
+}
+
+// DeleteKey removes a stored access key.
+func (s *Store) DeleteKey(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.keys {
+		if s.keys[i].Key != key {
+			continue
+		}
+		s.keys = append(s.keys[:i], s.keys[i+1:]...)
+		delete(s.keySeen, key)
+		s.persistKeysLocked()
+		return true
+	}
+	return false
+}
+
+// KeyDetails returns the stored access keys including their full value. Only the
+// admin API may expose this.
+type KeyDetail struct {
+	Key     string `json:"key"`
+	UID     uint32 `json:"uid"`
+	Added   int64  `json:"added"`
+	Token   string `json:"token,omitempty"`
+	Claimed int64  `json:"claimed,omitempty"`
+}
+
+// KeyDetails lists every stored access key with its full value.
+func (s *Store) KeyDetails() []KeyDetail {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]KeyDetail, 0, len(s.keys))
+	for _, k := range s.keys {
+		out = append(out, KeyDetail{Key: k.Key, UID: k.UID, Added: k.Added, Token: k.Token, Claimed: k.Claimed})
+	}
+	return out
+}
+
+// SavePolicy persists the runtime policy to the data directory.
+func (s *Store) SavePolicy(p pb.Policy) error {
+	b, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(s.dir, "policy.json")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// LoadPolicy reads the persisted runtime policy. A missing file is not an
+// error; the caller keeps its configured defaults.
+func (s *Store) LoadPolicy() (pb.Policy, bool) {
+	data, err := os.ReadFile(filepath.Join(s.dir, "policy.json"))
+	if err != nil {
+		return pb.Policy{}, false
+	}
+	var p pb.Policy
+	if err := json.Unmarshal(data, &p); err != nil {
+		return pb.Policy{}, false
+	}
+	return p, true
+}

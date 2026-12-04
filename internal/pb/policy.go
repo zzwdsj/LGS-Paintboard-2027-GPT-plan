@@ -1,0 +1,108 @@
+package pb
+
+import "time"
+
+// Policy is the runtime-tunable part of a bot configuration. The admin UI can
+// change it while the bot is running; zero fields mean "keep the current value".
+type Policy struct {
+	MaxTokens    int     `json:"max_tokens"`     // 0 = unlimited
+	Scale        int     `json:"scale"`          // initial upscale factor
+	MaxScale     int     `json:"max_scale"`      // upper bound for the automatic scale
+	PxPerToken   int     `json:"px_per_token"`   // foreground pixels one token should hold
+	MoveEverySec int     `json:"move_every_sec"` // 0 = never relocate
+	MoveBadRatio float64 `json:"move_bad_ratio"` // overwrite ratio that triggers a move
+	MoveStep     int     `json:"move_step"`      // placement search grid in pixels
+	MoveMargin   int     `json:"move_margin"`    // placement margin from the board edge
+}
+
+// Policy returns the current runtime policy.
+func (b *Bot) Policy() Policy {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	maxScale := b.cfg.MaxScale
+	if maxScale < b.cfg.Scale {
+		maxScale = b.cfg.Scale
+	}
+	return Policy{
+		MaxTokens:    b.limit,
+		Scale:        b.cfg.Scale,
+		MaxScale:     maxScale,
+		PxPerToken:   b.cfg.PxPerToken,
+		MoveEverySec: int(b.cfg.MoveEvery.Seconds()),
+		MoveBadRatio: b.cfg.MoveBadRatio,
+		MoveStep:     b.cfg.MoveStep,
+		MoveMargin:   b.cfg.MoveMargin,
+	}
+}
+
+// SetPolicy applies a runtime policy change. Values that are zero are ignored
+// so the admin form can submit a partial update. Changing the scale forces the
+// sizing pass to re-evaluate on its next tick.
+func (b *Bot) SetPolicy(p Policy) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if p.MaxTokens >= 0 {
+		b.limit = p.MaxTokens
+	}
+	if p.Scale > 0 {
+		if b.cfg.Scale != p.Scale {
+			b.cfg.Scale = p.Scale
+			b.nextResize = time.Now()
+		}
+		b.scale = p.Scale
+	}
+	if p.MaxScale > 0 {
+		b.cfg.MaxScale = p.MaxScale
+	}
+	if b.cfg.MaxScale < b.cfg.Scale {
+		b.cfg.MaxScale = b.cfg.Scale
+	}
+	if p.PxPerToken >= 0 {
+		b.cfg.PxPerToken = p.PxPerToken
+	}
+	if p.MoveEverySec >= 0 {
+		b.cfg.MoveEvery = time.Duration(p.MoveEverySec) * time.Second
+	}
+	if p.MoveBadRatio > 0 {
+		b.cfg.MoveBadRatio = p.MoveBadRatio
+	}
+	if p.MoveStep > 0 {
+		b.cfg.MoveStep = p.MoveStep
+	}
+	if p.MoveMargin > 0 {
+		b.cfg.MoveMargin = p.MoveMargin
+	}
+	b.nextResize = time.Now()
+}
+
+// RemoveToken drops a token from the drawing pool. Binding state is server-side
+// per connection, so dropping it locally is enough. It returns false when the
+// token was not registered.
+func (b *Bot) RemoveToken(secret [16]byte) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, tk := range b.toks {
+		if tk.Secret != secret {
+			continue
+		}
+		b.toks = append(b.toks[:i], b.toks[i+1:]...)
+		delete(b.bySlot, tk.Slot)
+		if b.eng != nil {
+			b.eng.SetTokens(b.toks)
+		}
+		return true
+	}
+	return false
+}
+
+// HasToken reports whether the token is in the drawing pool.
+func (b *Bot) HasToken(secret [16]byte) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, tk := range b.toks {
+		if tk.Secret == secret {
+			return true
+		}
+	}
+	return false
+}

@@ -29,23 +29,37 @@ type Server struct {
 	lim    *limiter
 	fs     http.Handler
 	server string
+	admin  *adminAuth
 }
 
 // NewServer wires the UI to a running bot. server is the paintboard base URL
-// used to claim paint tokens from submitted access keys.
-func NewServer(store *Store, bot *pb.Bot, logger *log.Logger, server string) (*Server, error) {
+// used to claim paint tokens from submitted access keys. adminPassword is the
+// initial admin password; an empty value leaves the admin API disabled until a
+// password is configured.
+func NewServer(store *Store, bot *pb.Bot, logger *log.Logger, server, adminPassword string) (*Server, error) {
 	sub, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		return nil, err
 	}
-	return &Server{
+	s := &Server{
 		store:  store,
 		bot:    bot,
 		log:    logger,
 		lim:    newLimiter(),
 		fs:     http.FileServer(http.FS(sub)),
 		server: strings.TrimRight(server, "/"),
-	}, nil
+		admin:  newAdminAuth(store.DataDir()),
+	}
+	if !s.admin.Load() {
+		if adminPassword == "" {
+			adminPassword = GeneratePassword()
+			logger.Printf("admin: generated password %s (saved to %s)", adminPassword, dataFilePath(store.DataDir(), "admin.json"))
+		}
+		if err := s.admin.SetPassword(adminPassword, true); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
 }
 
 // Handler returns the root HTTP handler.
@@ -57,6 +71,25 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/keys", s.handleKeys)
 	mux.HandleFunc("GET /api/log", s.handleLog)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
+
+	// Admin page and API.
+	mux.HandleFunc("GET /admin", s.handleAdminPage)
+	mux.HandleFunc("GET /admin/{$}", s.handleAdminPage)
+	mux.HandleFunc("POST /admin/api/login", s.handleAdminLogin)
+	mux.HandleFunc("POST /admin/api/logout", s.handleAdminLogout)
+	mux.HandleFunc("GET /admin/api/session", s.handleAdminSession)
+	mux.HandleFunc("POST /admin/api/password", s.adminGuard(s.handleAdminPassword))
+	mux.HandleFunc("GET /admin/api/overview", s.adminGuard(s.handleAdminOverview))
+	mux.HandleFunc("GET /admin/api/tokens", s.adminGuard(s.handleAdminTokens))
+	mux.HandleFunc("POST /admin/api/tokens", s.adminGuard(s.handleAdminTokens))
+	mux.HandleFunc("DELETE /admin/api/tokens/item", s.adminGuard(s.handleAdminTokenItem))
+	mux.HandleFunc("GET /admin/api/keys", s.adminGuard(s.handleAdminKeys))
+	mux.HandleFunc("DELETE /admin/api/keys", s.adminGuard(s.handleAdminKeys))
+	mux.HandleFunc("GET /admin/api/policy", s.adminGuard(s.handleAdminPolicy))
+	mux.HandleFunc("POST /admin/api/policy", s.adminGuard(s.handleAdminPolicy))
+	mux.HandleFunc("POST /admin/api/reclaim", s.adminGuard(s.handleAdminReclaim))
+	mux.HandleFunc("GET /admin/api/logs", s.adminGuard(s.handleAdminLogs))
+
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
 	})
@@ -413,6 +446,16 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"paints_reject": st.PaintsReject,
 		"version":       st.Version,
 		"target_px":     st.TargetPx,
+		"pos_x":         st.PosX,
+		"pos_y":         st.PosY,
+		"img_w":         st.ImgW,
+		"img_h":         st.ImgH,
+		"board_w":       st.BoardW,
+		"board_h":       st.BoardH,
+		"fg_done":       st.FgDone,
+		"fg_total":      st.FgTotal,
+		"layer":         st.Layer,
+		"scale":         st.Scale,
 	})
 }
 

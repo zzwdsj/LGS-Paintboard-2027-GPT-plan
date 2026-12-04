@@ -120,7 +120,7 @@ a:hover { text-decoration: underline; }
 
 .stats {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 0;
   margin: 0;
   border-top: 1px solid var(--line);
@@ -161,6 +161,64 @@ a:hover { text-decoration: underline; }
   border-top: 1px solid var(--line);
   background: var(--surface);
 }
+
+/* ---------- board map ---------- */
+
+.board-map {
+  padding: 26px 0 30px;
+  border-bottom: 1px solid var(--line);
+}
+
+.board-map-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.board-map-head h2 {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 650;
+}
+.board-map-head .hint { margin: 0; font-size: 13px; }
+
+.board-map-nums {
+  display: flex;
+  gap: 26px;
+  margin: 0;
+  flex-wrap: wrap;
+}
+.board-map-nums dt { font-size: 12px; color: var(--faint); margin-bottom: 2px; }
+.board-map-nums dd {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.board-canvas {
+  position: relative;
+  border: 1px solid var(--line-strong);
+  background:
+    linear-gradient(var(--line) 1px, transparent 1px) 0 0 / 100% 25%,
+    linear-gradient(90deg, var(--line) 1px, transparent 1px) 0 0 / 25% 100%,
+    var(--surface);
+  aspect-ratio: 2 / 1;
+  max-height: 340px;
+  width: 100%;
+}
+
+.board-box {
+  position: absolute;
+  border: 1px solid var(--accent);
+  background: rgba(29, 78, 216, 0.12);
+  transition: left 0.4s ease, top 0.4s ease, width 0.4s ease, height 0.4s ease;
+  pointer-events: none;
+}
+.board-box.no-pos { display: none; }
 
 /* ---------- panels ---------- */
 
@@ -429,8 +487,9 @@ input::placeholder { color: #b0b3ba; }
 @media (max-width: 720px) {
   .intro { grid-template-columns: 1fr; gap: 24px; padding-top: 30px; }
   .target { max-width: 320px; }
-  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .stats > div:nth-child(2n) { border-right: 0; }
+  .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .stats > div:nth-child(2n) { border-right: 1px solid var(--line); }
+  .stats > div:nth-child(3n) { border-right: 0; }
   .header-inner { height: 52px; }
   .brand { font-size: 14px; }
 }

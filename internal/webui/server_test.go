@@ -22,7 +22,7 @@ func testServer(t *testing.T) (*Server, *Store, *pb.Bot) {
 	}
 	tgt := pb.BuildTarget(8, 6, func(x, y int) (uint32, bool) { return pb.RGBA(0, 0, 0), true })
 	bot := pb.New(pb.Config{Server: "https://example.invalid", Target: tgt, Logger: logger})
-	srv, err := NewServer(store, bot, logger, "https://example.invalid")
+	srv, err := NewServer(store, bot, logger, "https://example.invalid", "test-password")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func TestClaimWithAccessKey(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	srv, err := NewServer(store, bot, logger, upstream.URL)
+	srv, err := NewServer(store, bot, logger, upstream.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +310,7 @@ func TestClaimWithAccessKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv2, err := NewServer(store2, bot, log.New(io.Discard, "", 0), upstream.URL)
+	srv2, err := NewServer(store2, bot, log.New(io.Discard, "", 0), upstream.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +382,7 @@ func TestKeysAndReclaim(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	srv, err := NewServer(store, bot, logger, upstream.URL)
+	srv, err := NewServer(store, bot, logger, upstream.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,6 +432,28 @@ func TestKeysAndReclaim(t *testing.T) {
 	}
 }
 
+// TestAdminAssets verifies the admin page and its static assets are served.
+func TestAdminAssets(t *testing.T) {
+	srv, _, _ := testServer(t)
+	h := srv.Handler()
+
+	w := do(t, h, "GET", "/admin", "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "管理后台") {
+		t.Fatalf("admin page = %d", w.Code)
+	}
+	for _, path := range []string{"/admin.css", "/admin.js"} {
+		w := do(t, h, "GET", path, "")
+		if w.Code != http.StatusOK || w.Body.Len() == 0 {
+			t.Fatalf("%s = %d", path, w.Code)
+		}
+	}
+	// The homepage carries the canvas position block.
+	w = do(t, h, "GET", "/", "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "当前画布位置") {
+		t.Fatalf("index = %d", w.Code)
+	}
+}
+
 func mustParse(t *testing.T, s string) [16]byte {
 	t.Helper()
 	b, err := hex.DecodeString(s)
@@ -441,4 +463,123 @@ func mustParse(t *testing.T, s string) [16]byte {
 	var out [16]byte
 	copy(out[:], b)
 	return out
+}
+
+// TestAdminAuthAndPolicy covers login, the guarded admin API, token deletion
+// and the runtime policy round trip.
+func TestAdminAuthAndPolicy(t *testing.T) {
+	srv, store, bot := testServer(t)
+	h := srv.Handler()
+
+	// The admin API is closed without a session.
+	if w := do(t, h, "GET", "/admin/api/overview", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth overview = %d", w.Code)
+	}
+	if w := do(t, h, "POST", "/admin/api/login", `{"password":"wrong"}`); w.Code != http.StatusUnauthorized {
+		t.Fatalf("bad login = %d", w.Code)
+	}
+	w := do(t, h, "POST", "/admin/api/login", `{"password":"test-password"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("login = %d body=%s", w.Code, w.Body.String())
+	}
+	var cookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == adminCookie {
+			cookie = c
+		}
+	}
+	if cookie == nil {
+		t.Fatal("login should set the admin cookie")
+	}
+
+	authed := func(method, target, body string) *httptest.ResponseRecorder {
+		var r *http.Request
+		if body == "" {
+			r = httptest.NewRequest(method, target, nil)
+		} else {
+			r = httptest.NewRequest(method, target, strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+		}
+		r.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// Session probe reflects the cookie.
+	var sess struct {
+		Authenticated bool `json:"authenticated"`
+	}
+	w = authed("GET", "/admin/api/session", "")
+	json.Unmarshal(w.Body.Bytes(), &sess)
+	if !sess.Authenticated {
+		t.Fatalf("session = %s", w.Body.String())
+	}
+
+	// Policy updates apply to the running bot and persist.
+	w = authed("POST", "/admin/api/policy", `{"max_tokens":7,"scale":2,"max_scale":5,"px_per_token":12,"move_every_sec":120,"move_bad_ratio":0.6,"move_step":16,"move_margin":4}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("policy = %d body=%s", w.Code, w.Body.String())
+	}
+	if p := bot.Policy(); p.MaxTokens != 7 || p.Scale != 2 || p.MaxScale != 5 || p.PxPerToken != 12 {
+		t.Fatalf("policy = %+v", p)
+	}
+	saved, ok := store.LoadPolicy()
+	if !ok || saved.MaxTokens != 7 || saved.MoveEverySec != 120 {
+		t.Fatalf("saved policy = %+v ok=%v", saved, ok)
+	}
+
+	// Adding then deleting a token also drops it from the bot.
+	secret := tokenHex(0x7e)
+	w = authed("POST", "/admin/api/tokens", `{"tokens":["`+secret+`"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin add = %d body=%s", w.Code, w.Body.String())
+	}
+	if _, total := bot.Bound(); total != 1 {
+		t.Fatalf("bot tokens = %d", total)
+	}
+	var list struct {
+		Tokens []TokenSummary `json:"tokens"`
+		Count  int            `json:"count"`
+	}
+	w = authed("GET", "/admin/api/tokens", "")
+	json.Unmarshal(w.Body.Bytes(), &list)
+	if list.Count != 1 || len(list.Tokens) != 1 {
+		t.Fatalf("admin tokens = %+v", list)
+	}
+	id := list.Tokens[0].ID
+	if w := authed("DELETE", "/admin/api/tokens/item?id="+id, ""); w.Code != http.StatusOK {
+		t.Fatalf("admin delete = %d body=%s", w.Code, w.Body.String())
+	}
+	if _, total := bot.Bound(); total != 0 {
+		t.Fatalf("bot tokens after delete = %d", total)
+	}
+	if store.TokenCount() != 0 {
+		t.Fatalf("store tokens after delete = %d", store.TokenCount())
+	}
+
+	// Access keys are listed with full values and can be deleted.
+	store.AddKey("admin-visible-key", 42)
+	var keyList struct {
+		Keys []KeyDetail `json:"keys"`
+	}
+	w = authed("GET", "/admin/api/keys", "")
+	json.Unmarshal(w.Body.Bytes(), &keyList)
+	if len(keyList.Keys) != 1 || keyList.Keys[0].Key != "admin-visible-key" {
+		t.Fatalf("admin keys = %+v", keyList)
+	}
+	if w := authed("DELETE", "/admin/api/keys?key=admin-visible-key", ""); w.Code != http.StatusOK {
+		t.Fatalf("delete key = %d", w.Code)
+	}
+	if store.KeyCount() != 0 {
+		t.Fatalf("keys after delete = %d", store.KeyCount())
+	}
+
+	// Logout invalidates the session.
+	if w := authed("POST", "/admin/api/logout", ""); w.Code != http.StatusOK {
+		t.Fatalf("logout = %d", w.Code)
+	}
+	if w := authed("GET", "/admin/api/overview", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("overview after logout = %d", w.Code)
+	}
 }

@@ -40,6 +40,19 @@ type Stats struct {
 	PaintsReject uint64
 	Version      uint64
 	TargetPx     int
+
+	// Position of the picture on the canvas: the foreground bounding box
+	// reported after the last relocation or resize.
+	PosX, PosY int
+	ImgW, ImgH int
+	BoardW     int
+	BoardH     int
+
+	// Foreground progress and the layer currently being painted.
+	FgDone  int
+	FgTotal int
+	Layer   int
+	Scale   int
 }
 
 // Config configures a Bot.
@@ -941,9 +954,6 @@ func (b *Bot) serverNow() uint64 {
 }
 
 func (b *Bot) logStats() {
-	if b.eng == nil {
-		return
-	}
 	b.mu.Lock()
 	bound := 0
 	for _, tk := range b.toks {
@@ -954,7 +964,13 @@ func (b *Bot) logStats() {
 	total := len(b.toks)
 	tgt := b.tgt
 	fgDone, fgTotal := b.foregroundProgressLocked()
-	layer := b.eng.Phase()
+	layer, paintsOK, paintsReject := 0, uint64(0), uint64(0)
+	if b.eng != nil {
+		layer = b.eng.Phase()
+		paintsOK = b.eng.PaintsOK
+		paintsReject = b.eng.PaintsReject
+	}
+	scale := b.scale
 	b.mu.Unlock()
 	knownWrong, unknown := 0, 0
 	if tgt != nil {
@@ -968,20 +984,37 @@ func (b *Bot) logStats() {
 			}
 		}
 	}
+	targetPx := 0
+	if tgt != nil {
+		targetPx = tgt.Len()
+	}
 	b.log.Printf("stats: bound %d/%d, painted %d ok / %d rejected, public v%d, layer %d, fg %d/%d, target %d px (wrong %d, unknown %d)",
-		bound, total, b.eng.PaintsOK, b.eng.PaintsReject, b.board.Version, layer,
-		fgDone, fgTotal, tgt.Len(), knownWrong, unknown)
+		bound, total, paintsOK, paintsReject, b.board.Version, layer,
+		fgDone, fgTotal, targetPx, knownWrong, unknown)
 	if b.cfg.OnStats != nil {
-		b.cfg.OnStats(Stats{
+		st := Stats{
 			Tokens:       total,
 			Bound:        bound,
-			PaintsOK:     b.eng.PaintsOK,
-			PaintsReject: b.eng.PaintsReject,
+			PaintsOK:     paintsOK,
+			PaintsReject: paintsReject,
 			Version:      b.board.Version,
-			TargetPx:     tgt.Len(),
-		})
+			TargetPx:     targetPx,
+			FgDone:       fgDone,
+			FgTotal:      fgTotal,
+			Layer:        layer,
+			Scale:        scale,
+			BoardW:       b.board.W,
+			BoardH:       b.board.H,
+		}
+		if tgt != nil {
+			if x0, y0, x1, y1, ok := tgt.ForegroundBounds(); ok {
+				st.PosX, st.PosY = x0, y0
+				st.ImgW, st.ImgH = x1-x0, y1-y0
+			}
+		}
+		b.cfg.OnStats(st)
 	}
-	if b.cfg.Debug && (knownWrong > 0 || unknown > 0) {
+	if b.cfg.Debug && tgt != nil && (knownWrong > 0 || unknown > 0) {
 		for pos := 0; pos < tgt.Len(); pos++ {
 			idx := tgt.Idx[pos]
 			c, ok := b.board.Belief(idx)

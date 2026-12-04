@@ -1,0 +1,382 @@
+const $ = (sel) => document.querySelector(sel);
+
+const STATUS_TEXT = {
+  0: "成功", 1: "冷却", 2: "无 token", 3: "token 无效",
+  4: "被封禁", 5: "未开放", 6: "IP 限制",
+};
+
+function escapeHTML(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+function fmtTime(ms) {
+  if (!ms) return "—";
+  return new Date(ms).toLocaleString("zh-CN", { hour12: false });
+}
+
+function colorOf(v) {
+  const r = (v & 255).toString(16).padStart(2, "0");
+  const g = ((v >> 8) & 255).toString(16).padStart(2, "0");
+  const b = ((v >> 16) & 255).toString(16).padStart(2, "0");
+  return "#" + r + g + b;
+}
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, {
+    cache: "no-store",
+    headers: opts.body ? { "Content-Type": "application/json" } : undefined,
+    ...opts,
+  });
+  let data = null;
+  try { data = await r.json(); } catch (_) { data = null; }
+  if (r.status === 401) {
+    showLogin();
+    throw new Error((data && data.error) || "登录已过期");
+  }
+  if (!r.ok) throw new Error((data && data.error) || `请求失败 (${r.status})`);
+  return data;
+}
+
+/* ---------- auth ---------- */
+
+function showLogin() {
+  $("#login-screen").classList.remove("hidden");
+  $("#admin-app").classList.add("hidden");
+}
+
+function showApp() {
+  $("#login-screen").classList.add("hidden");
+  $("#admin-app").classList.remove("hidden");
+  loadAll();
+}
+
+async function checkSession() {
+  try {
+    const r = await fetch("/admin/api/session", { cache: "no-store" });
+    const d = await r.json();
+    if (d.authenticated) showApp();
+    else showLogin();
+  } catch (_) {
+    showLogin();
+  }
+}
+
+$("#login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("#login-btn");
+  const err = $("#login-error");
+  err.textContent = "";
+  btn.disabled = true;
+  btn.textContent = "登录中…";
+  try {
+    const r = await fetch("/admin/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: $("#login-password").value }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      err.textContent = d.error || "登录失败";
+    } else {
+      $("#login-password").value = "";
+      showApp();
+    }
+  } catch (_) {
+    err.textContent = "网络错误，请稍后重试";
+  }
+  btn.disabled = false;
+  btn.textContent = "登录";
+});
+
+$("#logout-btn").addEventListener("click", async () => {
+  try { await fetch("/admin/api/logout", { method: "POST" }); } catch (_) {}
+  showLogin();
+});
+
+/* ---------- overview ---------- */
+
+async function loadOverview() {
+  let d;
+  try {
+    d = await api("/admin/api/overview");
+  } catch (_) { return; }
+  $("#overview-server").textContent = d.server || "";
+  $("#ov-tokens").innerHTML = `${d.bound} / ${d.tokens}`;
+  $("#ov-keys").textContent = d.access_keys ?? 0;
+  $("#ov-ok").textContent = Number(d.paints_ok || 0).toLocaleString("zh-CN");
+  $("#ov-reject").textContent = Number(d.paints_reject || 0).toLocaleString("zh-CN");
+  if (d.img_w) {
+    $("#ov-pos").innerHTML = `${d.pos_x}, ${d.pos_y} <small>${d.img_w}×${d.img_h}</small>`;
+  } else {
+    $("#ov-pos").textContent = "–";
+  }
+  if (d.fg_total) {
+    const pct = Math.round((d.fg_done / d.fg_total) * 100);
+    $("#ov-progress").innerHTML = `${pct}% <small>${d.fg_done}/${d.fg_total}</small>`;
+  } else {
+    $("#ov-progress").textContent = "–";
+  }
+  fillPolicy(d.policy || {});
+}
+
+$("#overview-refresh").addEventListener("click", loadOverview);
+
+/* ---------- policy ---------- */
+
+let policyDirty = false;
+["p-max-tokens", "p-scale", "p-max-scale", "p-px-token", "p-move-every",
+ "p-move-bad", "p-move-step", "p-move-margin"].forEach((id) => {
+  const el = document.getElementById(id);
+  el.addEventListener("input", () => { policyDirty = true; });
+});
+
+function fillPolicy(p) {
+  if (policyDirty) return;
+  $("#p-max-tokens").value = p.max_tokens ?? 0;
+  $("#p-scale").value = p.scale ?? 1;
+  $("#p-max-scale").value = p.max_scale ?? 4;
+  $("#p-px-token").value = p.px_per_token ?? 0;
+  $("#p-move-every").value = p.move_every_sec ?? 0;
+  $("#p-move-bad").value = p.move_bad_ratio ?? 0.5;
+  $("#p-move-step").value = p.move_step ?? 20;
+  $("#p-move-margin").value = p.move_margin ?? 8;
+}
+
+async function loadPolicy() {
+  try {
+    const p = await api("/admin/api/policy");
+    policyDirty = false;
+    fillPolicy(p);
+  } catch (_) {}
+}
+
+$("#policy-reload").addEventListener("click", () => { policyDirty = false; loadPolicy(); });
+
+$("#policy-save").addEventListener("click", async () => {
+  const msg = $("#policy-msg");
+  msg.textContent = "";
+  msg.className = "policy-msg";
+  const body = {
+    max_tokens: Number($("#p-max-tokens").value) || 0,
+    scale: Number($("#p-scale").value) || 1,
+    max_scale: Number($("#p-max-scale").value) || 1,
+    px_per_token: Number($("#p-px-token").value) || 0,
+    move_every_sec: Number($("#p-move-every").value) || 0,
+    move_bad_ratio: Number($("#p-move-bad").value) || 0,
+    move_step: Number($("#p-move-step").value) || 0,
+    move_margin: Number($("#p-move-margin").value) || 0,
+  };
+  try {
+    const d = await api("/admin/api/policy", { method: "POST", body: JSON.stringify(body) });
+    msg.textContent = "已保存并生效";
+    policyDirty = false;
+    fillPolicy(d.policy || body);
+  } catch (e) {
+    msg.textContent = e.message;
+    msg.className = "policy-msg err";
+  }
+});
+
+/* ---------- tokens ---------- */
+
+async function loadTokens() {
+  let d;
+  try { d = await api("/admin/api/tokens"); } catch (_) { return; }
+  const list = d.tokens || [];
+  const body = $("#token-body");
+  body.innerHTML = "";
+  $("#token-empty").classList.toggle("hidden", list.length > 0);
+  for (const t of list) {
+    const tr = document.createElement("tr");
+    const cls = t.status === "bound" ? "ok" : t.status === "invalid" ? "err" : "warn";
+    tr.innerHTML =
+      `<td class="mono">${escapeHTML(t.masked)}</td>` +
+      `<td><span class="pill ${cls}">${escapeHTML(t.status)}</span></td>` +
+      `<td class="mono">${t.entries}</td>` +
+      `<td class="mono">${fmtTime(t.added)}</td>` +
+      `<td><button class="danger" data-id="${escapeHTML(t.id)}">删除</button></td>`;
+    body.appendChild(tr);
+  }
+  body.querySelectorAll("button[data-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!confirm("确定删除这个 token？")) return;
+      try {
+        await api("/admin/api/tokens/item?id=" + encodeURIComponent(btn.dataset.id), { method: "DELETE" });
+        loadTokens();
+        loadOverview();
+      } catch (e) { alert(e.message); }
+    });
+  });
+}
+
+$("#tokens-refresh").addEventListener("click", loadTokens);
+
+$("#token-add").addEventListener("click", async () => {
+  const raw = $("#token-input").value;
+  const tokens = raw.split(/[\s,;，；]+/).map((s) => s.trim()).filter(Boolean);
+  if (tokens.length === 0) return;
+  const ul = $("#token-results");
+  ul.innerHTML = "";
+  try {
+    const d = await api("/admin/api/tokens", { method: "POST", body: JSON.stringify({ tokens }) });
+    for (const res of d.results || []) {
+      const li = document.createElement("li");
+      const cls = res.ok ? (res.status === "queued" ? "ok" : "warn") : "err";
+      li.innerHTML = `<span class="dot ${cls}"></span><span class="mono">${escapeHTML(res.masked || "—")}</span>` +
+        `<span>${escapeHTML(res.message || "")}</span>`;
+      ul.appendChild(li);
+    }
+    $("#token-input").value = "";
+    loadTokens();
+    loadOverview();
+  } catch (e) {
+    const li = document.createElement("li");
+    li.innerHTML = `<span class="dot err"></span><span>${escapeHTML(e.message)}</span>`;
+    ul.appendChild(li);
+  }
+});
+
+/* ---------- access keys ---------- */
+
+async function loadKeys() {
+  let d;
+  try { d = await api("/admin/api/keys"); } catch (_) { return; }
+  const list = d.keys || [];
+  const body = $("#key-body");
+  body.innerHTML = "";
+  $("#key-empty").classList.toggle("hidden", list.length > 0);
+  for (const k of list) {
+    const tr = document.createElement("tr");
+    const state = k.token ? "已换取 token" : "待申请";
+    const cls = k.token ? "ok" : "warn";
+    tr.innerHTML =
+      `<td class="mono">${escapeHTML(k.key)}</td>` +
+      `<td class="mono">${k.uid}</td>` +
+      `<td><span class="pill ${cls}">${state}</span></td>` +
+      `<td class="mono">${fmtTime(k.added)}</td>` +
+      `<td><button class="danger" data-key="${escapeHTML(k.key)}">删除</button></td>`;
+    body.appendChild(tr);
+  }
+  body.querySelectorAll("button[data-key]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!confirm("确定删除这个 Access Key？")) return;
+      try {
+        await api("/admin/api/keys?key=" + encodeURIComponent(btn.dataset.key), { method: "DELETE" });
+        loadKeys();
+        loadOverview();
+      } catch (e) { alert(e.message); }
+    });
+  });
+}
+
+$("#keys-refresh").addEventListener("click", loadKeys);
+
+$("#keys-reclaim").addEventListener("click", async () => {
+  const btn = $("#keys-reclaim");
+  btn.disabled = true;
+  try {
+    const d = await api("/admin/api/reclaim", { method: "POST" });
+    const list = d.results || [];
+    alert(list.length === 0 ? "所有 Access Key 都已换过 token" : `已处理 ${list.length} 个 Access Key`);
+    loadKeys();
+    loadTokens();
+    loadOverview();
+  } catch (e) {
+    alert(e.message);
+  }
+  btn.disabled = false;
+});
+
+/* ---------- paint log ---------- */
+
+async function loadLog() {
+  const raw = $("#log-token").value.trim();
+  const table = $("#log-table");
+  const tbody = table.querySelector("tbody");
+  tbody.innerHTML = "";
+  $("#log-empty").classList.remove("hidden");
+  $("#log-meta").textContent = "";
+  if (!raw) {
+    $("#log-empty").textContent = "输入 token 查看记录。";
+    return;
+  }
+  let d;
+  try {
+    d = await api("/admin/api/logs?token=" + encodeURIComponent(raw));
+  } catch (e) {
+    $("#log-meta").textContent = e.message;
+    return;
+  }
+  if (!d.found) {
+    $("#log-empty").textContent = "没有这个 token 的记录。";
+    return;
+  }
+  $("#log-empty").classList.add("hidden");
+  $("#log-meta").textContent =
+    `${d.token.masked} · ${d.token.status} · ${d.token.entries.length} 条记录`;
+  for (const e of d.token.entries) {
+    const tr = document.createElement("tr");
+    let coord = "—", colorCell = "—", detail = "", event = "绘制";
+    if (e.k === "bind") {
+      event = "绑定";
+      detail = `槽位 ${e.s}`;
+    } else {
+      const x = e.i % d.token.w;
+      const y = Math.floor(e.i / d.token.w);
+      coord = `<span class="mono">${x}, ${y}</span>`;
+      const hex = colorOf(e.c);
+      colorCell = `<span class="swatch" style="background:${hex}"></span><span class="mono">${hex}</span>`;
+      if (e.r === 0) detail = `tick ${e.n}`;
+      else if (e.r === 1) detail = `约 ${(e.v / 1e6).toFixed(2)}s 后重试`;
+      else detail = `槽位 ${e.s}`;
+    }
+    const cls = e.r === 0 ? "ok" : e.r === 1 ? "warn" : "err";
+    const label = e.k === "bind" ? (e.r === 0 ? "绑定成功" : "绑定失败") : (STATUS_TEXT[e.r] || `结果 ${e.r}`);
+    tr.innerHTML =
+      `<td class="mono">${new Date(e.t).toLocaleTimeString("zh-CN", { hour12: false })}</td>` +
+      `<td>${event}</td><td>${coord}</td><td>${colorCell}</td>` +
+      `<td><span class="pill ${cls}">${escapeHTML(label)}</span></td>` +
+      `<td class="mono">${escapeHTML(detail)}</td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+$("#log-btn").addEventListener("click", loadLog);
+
+/* ---------- password ---------- */
+
+$("#pwd-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const msg = $("#pwd-msg");
+  msg.textContent = "";
+  msg.className = "policy-msg";
+  try {
+    await api("/admin/api/password", {
+      method: "POST",
+      body: JSON.stringify({ old: $("#pwd-old").value, new: $("#pwd-new").value }),
+    });
+    msg.textContent = "密码已修改，请重新登录";
+    $("#pwd-old").value = "";
+    $("#pwd-new").value = "";
+    setTimeout(() => { showLogin(); }, 1200);
+  } catch (err) {
+    msg.textContent = err.message;
+    msg.className = "policy-msg err";
+  }
+});
+
+/* ---------- boot ---------- */
+
+function loadAll() {
+  loadOverview();
+  loadPolicy();
+  loadTokens();
+  loadKeys();
+}
+
+checkSession();
+setInterval(() => {
+  if (!$("#admin-app").classList.contains("hidden")) loadOverview();
+}, 8000);

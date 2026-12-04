@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>洛谷冬日画板GPT计划</title>
-<link rel="stylesheet" href="/style.css?v=6">
+<link rel="stylesheet" href="/style.css?v=7">
 <link rel="icon" href="/target.png">
 </head>
 <body>
@@ -31,12 +31,31 @@
         <div><dt>成功落笔</dt><dd id="stat-ok">–</dd></div>
         <div><dt>画面版本</dt><dd id="stat-version">–</dd></div>
         <div><dt>目标像素</dt><dd id="stat-target">–</dd></div>
+        <div><dt>画布位置</dt><dd id="stat-pos">–</dd></div>
       </dl>
     </div>
     <figure class="target">
       <img src="/target.png" alt="当前绘制目标">
       <figcaption>当前绘制目标</figcaption>
     </figure>
+  </section>
+
+  <section class="board-map" id="board-map">
+    <div class="board-map-head">
+      <div>
+        <h2>当前画布位置</h2>
+        <p class="hint" id="board-map-hint">正在等待机器人上报位置…</p>
+      </div>
+      <dl class="board-map-nums">
+        <div><dt>左上角坐标</dt><dd id="map-origin">–</dd></div>
+        <div><dt>图案尺寸</dt><dd id="map-size">–</dd></div>
+        <div><dt>前景进度</dt><dd id="map-progress">–</dd></div>
+        <div><dt>当前层</dt><dd id="map-layer">–</dd></div>
+      </dl>
+    </div>
+    <div class="board-canvas" id="board-canvas">
+      <span class="board-box" id="board-box"></span>
+    </div>
   </section>
 
   <section class="panel" id="panel-submit">
@@ -105,9 +124,11 @@
     <span>洛谷冬日画板GPT计划 · ikapb 协议自动绘制</span>
     <span class="sep">/</span>
     <span>Access Key 仅用于申请 token，请勿提交他人凭证</span>
+    <span class="sep">/</span>
+    <a href="/admin">管理后台</a>
   </div>
 </footer>
 
-<script src="/app.js?v=6"></script>
+<script src="/app.js?v=7"></script>
 </body>
 </html>
