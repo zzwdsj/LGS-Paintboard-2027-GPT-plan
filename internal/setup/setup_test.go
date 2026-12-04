@@ -131,15 +131,15 @@ func TestCaptionScalesWithFigure(t *testing.T) {
 		}
 		return x1 - x0, y1 - y0
 	}
-	// One glyph pixel is figW/71 cells wide, so the line spans exactly the
-	// figure width and its height doubles when the figure does.
-	smallW, smallH := measure(71)
-	largeW, largeH := measure(142)
-	if smallW != 71 || smallH != 5 {
-		t.Fatalf("small caption = %dx%d, want 71x5", smallW, smallH)
+	// One glyph pixel is figW/73 cells wide ('w' takes five columns), so the line
+	// spans exactly the figure width and its height doubles when the figure does.
+	smallW, smallH := measure(73)
+	largeW, largeH := measure(146)
+	if smallW != 73 || smallH != 5 {
+		t.Fatalf("small caption = %dx%d, want 73x5", smallW, smallH)
 	}
-	if largeW != 142 || largeH != 10 {
-		t.Fatalf("large caption = %dx%d, want 142x10", largeW, largeH)
+	if largeW != 146 || largeH != 10 {
+		t.Fatalf("large caption = %dx%d, want 146x10", largeW, largeH)
 	}
 }
 

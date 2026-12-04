@@ -389,11 +389,11 @@ func maskBounds(mask []bool, w, h int) (x0, y0, x1, y1 int, ok bool) {
 	return x0, y0, x1, y1, true
 }
 
-// captionGlyphs is a 3x5 bitmap font covering the characters of the project
-// URL. It is deliberately narrow: the caption has to fit under the badge, and a
-// 3+1 column per glyph keeps "paint.zzwdsj.cc.cd" about three quarters of the
-// badge width at every scale. Unknown characters advance the pen and draw
-// nothing.
+// captionGlyphs is a small bitmap font covering the characters of the project
+// URL. Glyphs are mostly three columns wide with one blank column between them,
+// except 'w' which gets five columns: a three-column 'w' collapses into a shape
+// that is easily mistaken for other letters at board resolution. Unknown
+// characters advance the pen and draw nothing.
 var captionGlyphs = map[rune][5]string{
 	'p': {"###", "#.#", "###", "#..", "#.."},
 	'a': {".#.", "#.#", "###", "#.#", "#.#"},
@@ -402,11 +402,16 @@ var captionGlyphs = map[rune][5]string{
 	't': {".#.", "###", ".#.", ".#.", "..#"},
 	'.': {"...", "...", "...", "...", ".#."},
 	'z': {"###", "..#", ".#.", "#..", "###"},
-	'w': {"#.#", "#.#", "###", "###", "#.#"},
+	'w': {"#...#", "#...#", "#.#.#", "#.#.#", ".#.#."},
 	'd': {"..#", "..#", "###", "#.#", "###"},
 	's': {".##", "#..", ".#.", "..#", "##."},
 	'j': {"..#", "...", "..#", "..#", "##."},
 	'c': {".##", "#..", "#..", "#..", ".##"},
+}
+
+// glyphColumns returns the bitmap width of a glyph.
+func glyphColumns(rows [5]string) int {
+	return len(rows[0])
 }
 
 // drawCaption renders text as white cells below the figure box and returns the
@@ -420,7 +425,17 @@ func drawCaption(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text stri
 		return 0, 0, 0, 0, false
 	}
 	runes := []rune(text)
-	cols := len(runes)*4 - 1 // 3 glyph columns plus one blank between glyphs
+	cols := 0
+	for _, r := range runes {
+		if rows, ok := captionGlyphs[r]; ok {
+			cols += glyphColumns(rows) + 1 // glyph plus one blank column
+		} else {
+			cols += 4
+		}
+	}
+	if cols > 0 {
+		cols-- // no blank column after the last glyph
+	}
 	if cols <= 0 {
 		return 0, 0, 0, 0, false
 	}
@@ -462,32 +477,36 @@ func drawCaption(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text stri
 	pen := tx
 	for _, r := range runes {
 		rows, ok := captionGlyphs[r]
-		if ok {
-			for gy := 0; gy < 5; gy++ {
-				row := rows[gy]
-				for gx := 0; gx < 3 && gx < len(row); gx++ {
-					if row[gx] != '#' {
+		if !ok {
+			pen += 4 * cell
+			continue
+		}
+		gw := glyphColumns(rows)
+		for gy := 0; gy < 5; gy++ {
+			row := rows[gy]
+			for gx := 0; gx < gw && gx < len(row); gx++ {
+				if row[gx] != '#' {
+					continue
+				}
+				for dy := 0; dy < cell; dy++ {
+					py := ty + gy*cell + dy
+					if py < 0 || py >= h {
 						continue
 					}
-					for dy := 0; dy < cell; dy++ {
-						py := ty + gy*cell + dy
-						if py < 0 || py >= h {
+					for dx := 0; dx < cell; dx++ {
+						px := pen + gx*cell + dx
+						if px < 0 || px >= w {
 							continue
 						}
-						for dx := 0; dx < cell; dx++ {
-							px := pen + gx*cell + dx
-							if px < 0 || px >= w {
-								continue
-							}
-							grid[py*w+px] = white
-							mask[py*w+px] = true
-						}
+						grid[py*w+px] = white
+						mask[py*w+px] = true
 					}
 				}
 			}
 		}
-		pen += 4 * cell
+		pen += (gw + 1) * cell
 	}
+	return tx, ty, tx + textW, ty + textH, true
 }
 
 // squareBox widens a box to a square while staying inside the board, centred on
