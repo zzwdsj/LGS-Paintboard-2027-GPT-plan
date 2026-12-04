@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>管理后台 · 洛谷冬日画板GPT计划</title>
 <meta name="robots" content="noindex, nofollow">
-<link rel="stylesheet" href="/admin.css?v=5">
+<link rel="stylesheet" href="/admin.css?v=6">
 <link rel="icon" href="/target.png">
 </head>
 <body>
@@ -26,6 +26,12 @@
     <div class="wrap header-inner">
       <a class="brand" href="/"><span class="brand-mark"></span>洛谷冬日画板GPT计划 · 管理后台</a>
       <div class="header-actions">
+        <span class="font-scale" title="单独调整管理后台的字号">
+          <button class="link-btn" id="font-smaller" type="button">A−</button>
+          <span class="font-scale-value" id="font-scale-value">100%</span>
+          <button class="link-btn" id="font-larger" type="button">A+</button>
+          <button class="link-btn" id="font-reset" type="button">重置</button>
+        </span>
         <a href="/" class="link-btn">返回主页</a>
         <button class="ghost" id="logout-btn">退出登录</button>
       </div>
@@ -235,6 +241,6 @@
   </div>
 </div>
 
-<script src="/admin.js?v=5"></script>
+<script src="/admin.js?v=6"></script>
 </body>
 </html>

@@ -16,6 +16,42 @@ function fmtTime(ms) {
   return new Date(ms).toLocaleString("zh-CN", { hour12: false });
 }
 
+/* ---------- font scale ---------- */
+
+/* The admin page carries its own text size so it can be made larger than the
+   public page. --fs multiplies the 16px root size used by admin.css. */
+const FONT_KEY = "pb_admin_font_scale";
+const FONT_STEPS = [0.8, 0.9, 1, 1.1, 1.2, 1.3, 1.4, 1.6];
+const FONT_DEFAULT = 1;
+
+function currentFontScale() {
+  const raw = parseFloat(localStorage.getItem(FONT_KEY));
+  return FONT_STEPS.includes(raw) ? raw : FONT_DEFAULT;
+}
+
+function applyFontScale(scale) {
+  document.documentElement.style.setProperty("--fs", String(scale));
+  try { localStorage.setItem(FONT_KEY, String(scale)); } catch (_) {}
+  const label = $("#font-scale-value");
+  if (label) label.textContent = Math.round(scale * 100) + "%";
+  const idx = FONT_STEPS.indexOf(scale);
+  const smaller = $("#font-smaller");
+  const larger = $("#font-larger");
+  if (smaller) smaller.disabled = idx <= 0;
+  if (larger) larger.disabled = idx >= FONT_STEPS.length - 1;
+}
+
+function stepFontScale(dir) {
+  const idx = FONT_STEPS.indexOf(currentFontScale());
+  const next = Math.min(Math.max(idx + dir, 0), FONT_STEPS.length - 1);
+  applyFontScale(FONT_STEPS[next]);
+}
+
+applyFontScale(currentFontScale());
+$("#font-smaller").addEventListener("click", () => stepFontScale(-1));
+$("#font-larger").addEventListener("click", () => stepFontScale(1));
+$("#font-reset").addEventListener("click", () => applyFontScale(FONT_DEFAULT));
+
 function colorOf(v) {
   const r = (v & 255).toString(16).padStart(2, "0");
   const g = ((v >> 8) & 255).toString(16).padStart(2, "0");

@@ -16,6 +16,10 @@
 
 * { box-sizing: border-box; }
 
+/* --fs is set from the toolbar so the whole admin UI can scale its text
+   independently of the public page. Keep font sizes in rem so this works. */
+html { font-size: calc(16px * var(--fs, 1)); }
+
 html, body {
   margin: 0;
   padding: 0;
@@ -23,7 +27,7 @@ html, body {
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  font-size: 16px;
+  font-size: 1rem;
   line-height: 1.65;
   -webkit-font-smoothing: antialiased;
 }
@@ -35,7 +39,7 @@ a:hover { text-decoration: underline; }
 
 .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
 
-.mono { font-family: var(--mono); font-size: 13.5px; }
+.mono { font-family: var(--mono); font-size: 0.84375rem; }
 
 /* ---------- login ---------- */
 
@@ -56,19 +60,19 @@ a:hover { text-decoration: underline; }
 
 .login-box h1 {
   margin: 0 0 6px;
-  font-size: 19px;
+  font-size: 1.1875rem;
   font-weight: 650;
 }
 
 .login-box p {
   margin: 0 0 20px;
   color: var(--muted);
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 
 .login-error {
   color: var(--err);
-  font-size: 14px;
+  font-size: 0.875rem;
   min-height: 20px;
   margin-top: 10px;
 }
@@ -88,7 +92,9 @@ a:hover { text-decoration: underline; }
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  height: 56px;
+  min-height: 56px;
+  flex-wrap: wrap;
+  padding: 6px 0;
 }
 
 .brand {
@@ -97,12 +103,27 @@ a:hover { text-decoration: underline; }
   gap: 8px;
   color: var(--text);
   font-weight: 600;
-  font-size: 16px;
+  font-size: 1rem;
 }
 
 .brand-mark { width: 10px; height: 10px; background: var(--text); display: inline-block; }
 
 .header-actions { display: inline-flex; align-items: center; gap: 14px; }
+
+.font-scale {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8125rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.font-scale .link-btn { font-size: 0.875rem; }
+.font-scale-value {
+  min-width: 3.2em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
 
 /* ---------- controls ---------- */
 
@@ -121,7 +142,7 @@ textarea {
   outline: none;
   transition: border-color 0.12s, box-shadow 0.12s;
 }
-textarea { min-height: 84px; resize: vertical; font-family: var(--mono); font-size: 14px; line-height: 1.7; }
+textarea { min-height: 84px; resize: vertical; font-family: var(--mono); font-size: 0.875rem; line-height: 1.7; }
 input:focus, textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.1);
@@ -145,7 +166,7 @@ button { font: inherit; }
 
 .ghost {
   appearance: none;
-  font-size: 14px;
+  font-size: 0.875rem;
   color: var(--text);
   background: var(--bg);
   border: 1px solid var(--line-strong);
@@ -157,7 +178,7 @@ button { font: inherit; }
 
 .danger {
   appearance: none;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   color: var(--err);
   background: none;
   border: 0;
@@ -168,7 +189,7 @@ button { font: inherit; }
 
 .link-btn {
   appearance: none;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   color: var(--accent);
   background: none;
   border: 0;
@@ -176,6 +197,7 @@ button { font: inherit; }
   cursor: pointer;
 }
 .link-btn:hover { text-decoration: underline; }
+.link-btn:disabled { opacity: 0.4; cursor: default; text-decoration: none; }
 
 /* ---------- layout ---------- */
 
@@ -191,10 +213,10 @@ main { padding: 28px 0 60px; }
   gap: 12px;
   margin-bottom: 4px;
 }
-.section-head h2 { margin: 0; font-size: 17.5px; font-weight: 650; }
+.section-head h2 { margin: 0; font-size: 1.09375rem; font-weight: 650; }
 .section-head .tools { display: inline-flex; align-items: center; gap: 14px; }
 
-.hint { margin: 0 0 16px; color: var(--muted); font-size: 14px; max-width: 76ch; }
+.hint { margin: 0 0 16px; color: var(--muted); font-size: 0.875rem; max-width: 76ch; }
 
 /* ---------- overview ---------- */
 
@@ -209,14 +231,14 @@ main { padding: 28px 0 60px; }
   border-right: 1px solid var(--line);
 }
 .overview > div:last-child { border-right: 0; }
-.overview dt { font-size: 13px; color: var(--faint); margin-bottom: 2px; }
+.overview dt { font-size: 0.8125rem; color: var(--faint); margin-bottom: 2px; }
 .overview dd {
   margin: 0;
-  font-size: 19px;
+  font-size: 1.1875rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-.overview dd small { font-size: 13px; color: var(--muted); font-weight: 400; }
+.overview dd small { font-size: 0.8125rem; color: var(--muted); font-weight: 400; }
 
 .overview-actions {
   display: flex;
@@ -240,11 +262,11 @@ main { padding: 28px 0 60px; }
   background: var(--bg);
 }
 
-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
 th {
   text-align: left;
   font-weight: 600;
-  font-size: 13px;
+  font-size: 0.8125rem;
   color: var(--muted);
   padding: 8px 10px;
   border-bottom: 1px solid var(--line-strong);
@@ -255,7 +277,7 @@ th:last-child, td:last-child { text-align: right; }
 
 .pill {
   display: inline-block;
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   line-height: 1.5;
   padding: 1px 6px;
   border: 1px solid currentColor;
@@ -265,7 +287,7 @@ th:last-child, td:last-child { text-align: right; }
 .pill.warn { color: var(--warn); }
 .pill.err { color: var(--err); }
 
-.empty { color: var(--faint); font-size: 14px; margin: 14px 0; }
+.empty { color: var(--faint); font-size: 0.875rem; margin: 14px 0; }
 
 /* ---------- policy form ---------- */
 
@@ -277,14 +299,14 @@ th:last-child, td:last-child { text-align: right; }
 .policy-grid label { display: block; }
 .policy-grid .field-label {
   display: block;
-  font-size: 13px;
+  font-size: 0.8125rem;
   color: var(--muted);
   margin-bottom: 5px;
 }
-.policy-grid .field-unit { font-size: 12.5px; color: var(--faint); margin-top: 3px; display: block; }
+.policy-grid .field-unit { font-size: 0.78125rem; color: var(--faint); margin-top: 3px; display: block; }
 
 .policy-actions { display: flex; align-items: center; gap: 14px; margin-top: 18px; }
-.policy-msg { font-size: 14px; color: var(--ok); }
+.policy-msg { font-size: 0.875rem; color: var(--ok); }
 .policy-msg.err { color: var(--err); }
 
 /* ---------- add forms ---------- */
@@ -300,7 +322,7 @@ th:last-child, td:last-child { text-align: right; }
   gap: 10px;
   padding: 7px 2px;
   border-bottom: 1px solid var(--line);
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 .dot { width: 8px; height: 8px; flex: 0 0 8px; background: var(--faint); }
 .dot.ok { background: var(--ok); }
@@ -335,8 +357,8 @@ th:last-child, td:last-child { text-align: right; }
   gap: 10px 24px;
   margin: 0;
 }
-.lookup-grid dt { font-size: 13px; color: var(--faint); margin-bottom: 2px; }
-.lookup-grid dd { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.lookup-grid dt { font-size: 0.8125rem; color: var(--faint); margin-bottom: 2px; }
+.lookup-grid dd { margin: 0; font-size: 0.875rem; overflow-wrap: anywhere; }
 .lookup-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
 .lookup-actions { margin-top: 12px; }
 
@@ -368,7 +390,7 @@ th:last-child, td:last-child { text-align: right; }
 
 .modal-box h3 {
   margin: 0 0 8px;
-  font-size: 17px;
+  font-size: 1.0625rem;
   font-weight: 650;
 }
 
