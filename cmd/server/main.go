@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -76,7 +77,30 @@ func run() error {
 	if autoPlace {
 		startX, startY = 0, 0
 	}
-	tgt, err := setup.BuildTarget(w, h, *target, *rectRaw, *colorRaw, *bgRaw, *scale, startX, startY, *halo)
+	// The test phase draws the project URL under the badge, scaled with the
+	// picture itself; the official phase drops the line. The caption follows the
+	// upstream access mode so it survives restarts, resizes and the phase
+	// switch.
+	caption := new(atomic.Pointer[string])
+	setCaption := func(mode string) (changed bool) {
+		want := ""
+		if mode == "none" {
+			want = setup.TestCaption
+		}
+		if cur := caption.Load(); cur != nil && *cur == want {
+			return false
+		}
+		caption.Store(&want)
+		return true
+	}
+	captionNow := func() string {
+		if p := caption.Load(); p != nil {
+			return *p
+		}
+		return ""
+	}
+	setCaption(meta.Issuance.AccessMode)
+	tgt, err := setup.BuildTargetWithCaption(w, h, *target, *rectRaw, *colorRaw, *bgRaw, *scale, startX, startY, *halo, captionNow())
 	if err != nil {
 		return err
 	}
@@ -115,13 +139,13 @@ func run() error {
 		OnPaint:   store.OnPaint,
 		OnStats:   store.SetStats,
 	}
-	if autoPlace || (sizing && *rectRaw == "") {
-		cfg.Rebuild = func(scale float64, x, y int) (*pb.Target, error) {
-			return setup.BuildTarget(w, h, *target, *rectRaw, *colorRaw, *bgRaw, scale, x, y, *halo)
-		}
-		cfg.Scale = *scale
-		cfg.MaxScale = *maxScale
+	// Rebuilding is always available so the test-phase caption can be dropped
+	// when the official event starts and later resizes keep the same shape.
+	cfg.Rebuild = func(scale float64, x, y int) (*pb.Target, error) {
+		return setup.BuildTargetWithCaption(w, h, *target, *rectRaw, *colorRaw, *bgRaw, scale, x, y, *halo, captionNow())
 	}
+	cfg.Scale = *scale
+	cfg.MaxScale = *maxScale
 	if autoPlace {
 		cfg.MoveEvery = *move
 		cfg.MoveBadRatio = *moveBad
@@ -144,6 +168,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// When the official phase starts the caption disappears with a single target
+	// rebuild; the engine keeps painting the badge at its current size.
+	srv.SetAccessModeHook(func(mode string) {
+		if setCaption(mode) {
+			bot.RefreshTarget()
+		}
+	})
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

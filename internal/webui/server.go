@@ -38,6 +38,7 @@ type Server struct {
 	modeMu   sync.Mutex
 	mode     string // upstream issuance.access_mode, cached for accessModeTTL
 	modeTime time.Time
+	modeHook func(string) // called when the cached mode changes
 }
 
 // NewServer wires the UI to a running bot. server is the paintboard base URL
@@ -396,10 +397,24 @@ func (s *Server) accessMode() string {
 	return meta.Issuance.AccessMode
 }
 
+// SetAccessModeHook installs a callback that runs whenever the upstream
+// issuance mode changes. The bot uses it to drop the test-phase caption from
+// the target the moment the official event starts.
+func (s *Server) SetAccessModeHook(fn func(string)) {
+	s.modeMu.Lock()
+	s.modeHook = fn
+	s.modeMu.Unlock()
+}
+
 func (s *Server) cacheAccessMode(mode string) {
 	s.modeMu.Lock()
+	changed := s.mode != mode
 	s.mode, s.modeTime = mode, time.Now()
+	hook := s.modeHook
 	s.modeMu.Unlock()
+	if changed && hook != nil {
+		hook(mode)
+	}
 }
 
 // cachedAccessMode never touches the network; the stats endpoint uses it.

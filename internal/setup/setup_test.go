@@ -119,6 +119,57 @@ func TestBuildTargetBackgroundIsSquare(t *testing.T) {
 	}
 }
 
+func TestCaptionScalesWithFigure(t *testing.T) {
+	const w, h = 200, 60
+	measure := func(figW int) (int, int) {
+		grid := make([]uint32, w*h)
+		mask := make([]bool, w*h)
+		drawCaption(grid, mask, w, h, 0, 10, figW, 30, TestCaption)
+		x0, y0, x1, y1, ok := maskBounds(mask, w, h)
+		if !ok {
+			t.Fatalf("figW=%d: caption not drawn", figW)
+		}
+		return x1 - x0, y1 - y0
+	}
+	// One glyph pixel is figW/71 cells wide, so the line spans exactly the
+	// figure width and its height doubles when the figure does.
+	smallW, smallH := measure(71)
+	largeW, largeH := measure(142)
+	if smallW != 71 || smallH != 5 {
+		t.Fatalf("small caption = %dx%d, want 71x5", smallW, smallH)
+	}
+	if largeW != 142 || largeH != 10 {
+		t.Fatalf("large caption = %dx%d, want 142x10", largeW, largeH)
+	}
+}
+
+func TestBuildTargetCaptionOnlyInTestPhase(t *testing.T) {
+	const w, h = 120, 80
+	plain, err := BuildTargetWithCaption(w, h, "", "10,10,71,20", "#ffffff", "#000000", 1, -1, -1, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	testPhase, err := BuildTargetWithCaption(w, h, "", "10,10,71,20", "#ffffff", "#000000", 1, -1, -1, 1, TestCaption)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if testPhase.BasePx != plain.BasePx {
+		t.Fatalf("caption changed BasePx: %d vs %d", testPhase.BasePx, plain.BasePx)
+	}
+	if testPhase.ForegroundCount() <= plain.ForegroundCount() {
+		t.Fatalf("caption added no pixels: %d vs %d", testPhase.ForegroundCount(), plain.ForegroundCount())
+	}
+	_, py0, _, py1, _ := plain.ForegroundBounds()
+	_, ty0, _, ty1, _ := testPhase.ForegroundBounds()
+	if ty0 != py0 || ty1 <= py1 {
+		t.Fatalf("caption bounds = (%d,%d), want the figure top %d and a taller box than %d", ty0, ty1, py0, py1)
+	}
+	// The black plate has to hold the caption line as well.
+	if testPhase.PhaseEnd == 0 || testPhase.Len() <= testPhase.PhaseEnd {
+		t.Fatalf("no background plate behind the captioned target: len=%d phaseEnd=%d", testPhase.Len(), testPhase.PhaseEnd)
+	}
+}
+
 func TestBuildTargetBackgroundDisabled(t *testing.T) {
 	for _, raw := range []string{"", "none", "off"} {
 		tgt, err := BuildTarget(4, 4, "", "0,0,2,2", "#010203", raw, 1, -1, -1, 0)

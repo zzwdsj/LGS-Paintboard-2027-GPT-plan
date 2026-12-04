@@ -79,8 +79,9 @@ Content-Type: application/json
 1. 页面提交 Access Key 时先**持久化密钥**，再尝试换取 token。
 2. 换取成功的 token 自动加入绘制队列。
 3. `ReclaimLoop` 每 2 分钟检查一次 `/api/meta`，一旦 `access_mode` 变为 `luogu`，自动为所有「已存密钥但无 token」的条目补换 token。
-4. `/api/log` 同时接受 token 和 Access Key，自动识别。
-5. 提交入口按阶段收口：测试阶段 `/api/tokens` 返回 `403` 并提示提交 Access Key，正式阶段恢复接受 paint token；阶段值缓存在内存中（1 分钟），并通过 `/api/stats` 的 `access_mode` 字段暴露给页面。
+4. 阶段切换同时触发一次目标重建（`Bot.RefreshTarget`）：测试阶段徽标下方的 `paint.zzwdsj.cc.cd` 题注在正式阶段被抹掉，缩放与位置保持不变。
+5. `/api/log` 同时接受 token 和 Access Key，自动识别。
+6. 提交入口按阶段收口：测试阶段 `/api/tokens` 返回 `403` 并提示提交 Access Key，正式阶段恢复接受 paint token；阶段值缓存在内存中（1 分钟），并通过 `/api/stats` 的 `access_mode` 字段暴露给页面。
 
 ## 声呐（Sonar）
 

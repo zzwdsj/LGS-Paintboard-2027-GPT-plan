@@ -178,6 +178,24 @@ func ResolveTokens(server, uidsRaw, tokensRaw string, meta *Meta) ([][16]byte, [
 // painted around near-white parts of the pattern: those pixels would otherwise
 // merge with the white canvas.
 func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64, xOff, yOff, halo int) (*pb.Target, error) {
+	return BuildTargetWithCaption(w, h, path, rectRaw, colorRaw, bgRaw, scale, xOff, yOff, halo, "")
+}
+
+// TestCaption is drawn under the badge while the board is in its test phase, so
+// the shared canvas advertises where the project lives. The official phase
+// drops the line and rebuilds the square plate around the badge alone.
+const TestCaption = "paint.zzwdsj.cc.cd"
+
+// BuildTargetWithCaption is BuildTarget with an optional caption drawn under
+// the figure, used in the test phase to show the project URL. The caption is
+// white and sits on the black square; its font scales with the figure (one font
+// pixel becomes several board cells), so the line keeps the same proportion to
+// the badge at every size and never grows wider than the figure when there is
+// room for that.
+func BuildTargetWithCaption(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64, xOff, yOff, halo int, caption string) (*pb.Target, error) {
+	if strings.TrimSpace(path) == "" && strings.TrimSpace(rectRaw) == "" {
+		return nil, errors.New("provide -target <image> or -rect x,y,w,h")
+	}
 	var bgCol uint32
 	hasBG := false
 	switch strings.ToLower(strings.TrimSpace(bgRaw)) {
@@ -189,25 +207,9 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64,
 		}
 		bgCol, hasBG = col, true
 	}
-	withBackground := func(x0, y0, x1, y1 int, fg func(x, y int) (uint32, bool)) *pb.Target {
-		if !hasBG {
-			return pb.BuildTarget(w, h, fg)
-		}
-		x0, y0, x1, y1 = squareBox(x0, y0, x1, y1, w, h)
-		if x1 <= x0 || y1 <= y0 {
-			return pb.BuildTarget(w, h, fg)
-		}
-		bg := func(x, y int) (uint32, bool) {
-			if x < x0 || x >= x1 || y < y0 || y >= y1 {
-				return 0, false
-			}
-			if _, ok := fg(x, y); ok {
-				return 0, false
-			}
-			return bgCol, true
-		}
-		return pb.BuildLayeredTarget(w, h, fg, bg)
-	}
+	grid := make([]uint32, w*h)
+	mask := make([]bool, w*h)
+	var srcW, srcH, offX, offY, basePx int
 	if rectRaw != "" {
 		var x, y, rw, rh int
 		if _, err := fmt.Sscanf(rectRaw, "%d,%d,%d,%d", &x, &y, &rw, &rh); err != nil {
@@ -217,88 +219,128 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64,
 		if err != nil {
 			return nil, err
 		}
-		t := withBackground(x, y, x+rw, y+rh, func(px, py int) (uint32, bool) {
-			if px >= x && px < x+rw && py >= y && py < y+rh {
-				return col, true
-			}
-			return 0, false
-		})
-		t.SrcW, t.SrcH, t.OffX, t.OffY = rw, rh, x, y
-		t.BasePx = rw * rh
-		return t, nil
-	}
-	if path == "" {
-		return nil, errors.New("provide -target <image> or -rect x,y,w,h")
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	img, _, err := image.Decode(f)
-	if err != nil {
-		return nil, err
-	}
-	if scale <= 0 {
-		scale = 1
-	}
-	if scale < 0.05 {
-		scale = 0.05
-	}
-	b := img.Bounds()
-	sw, sh := b.Dx(), b.Dy()
-	iw := int(math.Round(float64(sw) * scale))
-	ih := int(math.Round(float64(sh) * scale))
-	if iw < 1 {
-		iw = 1
-	}
-	if ih < 1 {
-		ih = 1
-	}
-	if xOff < 0 {
-		xOff = (w - iw) / 2
-	}
-	if yOff < 0 {
-		yOff = (h - ih) / 2
-	}
-	grid := make([]uint32, w*h)
-	mask := make([]bool, w*h)
-	// Nearest-neighbour resampling. Each destination cell samples its source
-	// rectangle, so an integer upscale is exactly block replication while a
-	// downscale still keeps thin strokes (any covered pixel is a candidate).
-	for dy := 0; dy < ih; dy++ {
-		sy0, sy1 := dy*sh/ih, (dy+1)*sh/ih
-		if sy1 <= sy0 {
-			sy1 = sy0 + 1
-		}
-		py := yOff + dy
-		if py < 0 || py >= h {
-			continue
-		}
-		for dx := 0; dx < iw; dx++ {
-			sx0, sx1 := dx*sw/iw, (dx+1)*sw/iw
-			if sx1 <= sx0 {
-				sx1 = sx0 + 1
-			}
-			col, ok := sampleCell(img, b, sx0, sy0, sx1, sy1)
-			if !ok {
+		for py := y; py < y+rh; py++ {
+			if py < 0 || py >= h {
 				continue
 			}
-			px := xOff + dx
-			if px < 0 || px >= w {
+			for px := x; px < x+rw; px++ {
+				if px < 0 || px >= w {
+					continue
+				}
+				grid[py*w+px] = col
+				mask[py*w+px] = true
+			}
+		}
+		srcW, srcH, offX, offY, basePx = rw, rh, x, y, rw*rh
+	} else {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		img, _, err := image.Decode(f)
+		if err != nil {
+			return nil, err
+		}
+		if scale <= 0 {
+			scale = 1
+		}
+		if scale < 0.05 {
+			scale = 0.05
+		}
+		b := img.Bounds()
+		sw, sh := b.Dx(), b.Dy()
+		iw := int(math.Round(float64(sw) * scale))
+		ih := int(math.Round(float64(sh) * scale))
+		if iw < 1 {
+			iw = 1
+		}
+		if ih < 1 {
+			ih = 1
+		}
+		if xOff < 0 {
+			xOff = (w - iw) / 2
+		}
+		if yOff < 0 {
+			yOff = (h - ih) / 2
+		}
+		// Nearest-neighbour resampling. Each destination cell samples its source
+		// rectangle, so an integer upscale is exactly block replication while a
+		// downscale still keeps thin strokes (any covered pixel is a candidate).
+		for dy := 0; dy < ih; dy++ {
+			sy0, sy1 := dy*sh/ih, (dy+1)*sh/ih
+			if sy1 <= sy0 {
+				sy1 = sy0 + 1
+			}
+			py := yOff + dy
+			if py < 0 || py >= h {
 				continue
 			}
-			grid[py*w+px] = col
-			mask[py*w+px] = true
+			for dx := 0; dx < iw; dx++ {
+				sx0, sx1 := dx*sw/iw, (dx+1)*sw/iw
+				if sx1 <= sx0 {
+					sx1 = sx0 + 1
+				}
+				col, ok := sampleCell(img, b, sx0, sy0, sx1, sy1)
+				if !ok {
+					continue
+				}
+				px := xOff + dx
+				if px < 0 || px >= w {
+					continue
+				}
+				grid[py*w+px] = col
+				mask[py*w+px] = true
+			}
 		}
+		srcW, srcH, offX, offY, basePx = b.Dx(), b.Dy(), xOff, yOff, countOpaque(img, b)
 	}
 	haloCol := pb.RGBA(0, 0, 0)
 	if hasBG && !isNearWhite(bgCol) {
 		haloCol = bgCol
 	}
 	addHalo(grid, mask, w, h, halo, haloCol)
-	x0, y0, x1, y1 := w, h, 0, 0
+	x0, y0, x1, y1, ok := maskBounds(mask, w, h)
+	if ok && caption != "" {
+		drawCaption(grid, mask, w, h, x0, y0, x1, y1, caption)
+		// The caption is white like the badge, so it needs the same dark ring to
+		// be visible on the white canvas before the plate is painted.
+		addHalo(grid, mask, w, h, halo, haloCol)
+		x0, y0, x1, y1, _ = maskBounds(mask, w, h)
+	}
+	withBackground := func() *pb.Target {
+		fg := func(px, py int) (uint32, bool) {
+			i := py*w + px
+			return grid[i], mask[i]
+		}
+		if !hasBG {
+			return pb.BuildTarget(w, h, fg)
+		}
+		bx0, by0, bx1, by1 := squareBox(x0, y0, x1, y1, w, h)
+		if bx1 <= bx0 || by1 <= by0 {
+			return pb.BuildTarget(w, h, fg)
+		}
+		bg := func(px, py int) (uint32, bool) {
+			if px < bx0 || px >= bx1 || py < by0 || py >= by1 {
+				return 0, false
+			}
+			if mask[py*w+px] {
+				return 0, false
+			}
+			return bgCol, true
+		}
+		return pb.BuildLayeredTarget(w, h, fg, bg)
+	}
+	t := withBackground()
+	t.SrcW, t.SrcH, t.OffX, t.OffY = srcW, srcH, offX, offY
+	t.BasePx = basePx
+	return t, nil
+}
+
+// maskBounds returns the bounding box of the painted cells with an exclusive
+// right/bottom edge.
+func maskBounds(mask []bool, w, h int) (x0, y0, x1, y1 int, ok bool) {
+	x0, y0, x1, y1 = w, h, 0, 0
 	for py := 0; py < h; py++ {
 		for px := 0; px < w; px++ {
 			if !mask[py*w+px] {
@@ -318,13 +360,111 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64,
 			}
 		}
 	}
-	t := withBackground(x0, y0, x1, y1, func(px, py int) (uint32, bool) {
-		i := py*w + px
-		return grid[i], mask[i]
-	})
-	t.SrcW, t.SrcH, t.OffX, t.OffY = b.Dx(), b.Dy(), xOff, yOff
-	t.BasePx = countOpaque(img, b)
-	return t, nil
+	if x1 <= x0 || y1 <= y0 {
+		return 0, 0, 0, 0, false
+	}
+	return x0, y0, x1, y1, true
+}
+
+// captionGlyphs is a 3x5 bitmap font covering the characters of the project
+// URL. It is deliberately narrow: the caption has to fit under the badge, and a
+// 3+1 column per glyph keeps "paint.zzwdsj.cc.cd" about three quarters of the
+// badge width at every scale. Unknown characters advance the pen and draw
+// nothing.
+var captionGlyphs = map[rune][5]string{
+	'p': {"###", "#.#", "###", "#..", "#.."},
+	'a': {".#.", "#.#", "###", "#.#", "#.#"},
+	'i': {".#.", "##.", ".#.", ".#.", "###"},
+	'n': {"#.#", "##.", "#.#", "#.#", "#.#"},
+	't': {".#.", "###", ".#.", ".#.", "..#"},
+	'.': {"...", "...", "...", "...", ".#."},
+	'z': {"###", "..#", ".#.", "#..", "###"},
+	'w': {"#.#", "#.#", "###", "###", "#.#"},
+	'd': {"..#", "..#", "###", "#.#", "###"},
+	's': {".##", "#..", ".#.", "..#", "##."},
+	'j': {"..#", "...", "..#", "..#", "##."},
+	'c': {".##", "#..", "#..", "#..", ".##"},
+}
+
+// drawCaption renders text as white cells below the figure box. The font scales
+// with the figure (one font pixel becomes a small run of board cells), so the
+// line keeps its proportion to the badge at every size and grows with it. The
+// black plate is derived from the painted cells afterwards, so the caption
+// always sits on it.
+func drawCaption(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text string) {
+	text = strings.TrimSpace(text)
+	if text == "" || x1 <= x0 || y1 <= y0 {
+		return
+	}
+	runes := []rune(text)
+	cols := len(runes)*4 - 1 // 3 glyph columns plus one blank between glyphs
+	if cols <= 0 {
+		return
+	}
+	figW := x1 - x0
+	if cols > w {
+		return // not even a single-cell font fits on the board
+	}
+	// One glyph pixel is sized so the whole line is about as wide as the badge,
+	// which makes the caption shrink and grow together with the picture. For a
+	// badge that is too small for a readable line the font stays at one cell and
+	// the black plate widens to hold it.
+	cell := figW / cols
+	if cell < 1 {
+		cell = 1
+	}
+	if lim := w / cols; lim < cell {
+		cell = lim
+	}
+	if cell < 1 {
+		return
+	}
+	textW, textH := cols*cell, 5*cell
+	gap := cell
+	if gap < 1 {
+		gap = 1
+	}
+	tx := x0 + (figW-textW)/2
+	if tx < 0 {
+		tx = 0
+	}
+	if tx+textW > w {
+		tx = w - textW
+	}
+	ty := y1 + gap
+	if ty+textH > h {
+		return // no room below the figure
+	}
+	white := pb.RGBA(255, 255, 255)
+	pen := tx
+	for _, r := range runes {
+		rows, ok := captionGlyphs[r]
+		if ok {
+			for gy := 0; gy < 5; gy++ {
+				row := rows[gy]
+				for gx := 0; gx < 3 && gx < len(row); gx++ {
+					if row[gx] != '#' {
+						continue
+					}
+					for dy := 0; dy < cell; dy++ {
+						py := ty + gy*cell + dy
+						if py < 0 || py >= h {
+							continue
+						}
+						for dx := 0; dx < cell; dx++ {
+							px := pen + gx*cell + dx
+							if px < 0 || px >= w {
+								continue
+							}
+							grid[py*w+px] = white
+							mask[py*w+px] = true
+						}
+					}
+				}
+			}
+		}
+		pen += 4 * cell
+	}
 }
 
 // squareBox widens a box to a square while staying inside the board, centred on

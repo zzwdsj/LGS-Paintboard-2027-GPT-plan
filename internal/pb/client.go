@@ -1024,6 +1024,38 @@ func (b *Bot) maybeResize() {
 	b.nextMove = time.Now().Add(moveEvery)
 }
 
+// RefreshTarget rebuilds the picture at its current scale and offset. It is
+// used when the target itself changes (for example the test-phase caption is
+// dropped once the official event starts) and therefore has to reset progress.
+func (b *Bot) RefreshTarget() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cfg.Rebuild == nil || b.tgt == nil {
+		return
+	}
+	scale := b.scale
+	x, y := b.tgt.OffX, b.tgt.OffY
+	if x0, y0, _, _, ok := b.tgt.ForegroundBounds(); ok && b.tgt.OffX < 0 {
+		x, y = x0, y0
+	}
+	tgt, err := b.cfg.Rebuild(scale, x, y)
+	if err != nil {
+		b.log.Printf("refresh: rebuild scale %.2f at (%d,%d): %v", scale, x, y, err)
+		return
+	}
+	if tgt.W != b.board.W || tgt.H != b.board.H {
+		b.log.Printf("refresh: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
+		return
+	}
+	b.tgt = tgt
+	if b.eng != nil {
+		b.eng.SetTarget(tgt)
+	}
+	b.board.ResetLive()
+	b.badStreak, b.moveStreak = 0, 0
+	b.log.Printf("refresh: target rebuilt at scale %.2f, %d px", scale, tgt.ForegroundCount())
+}
+
 func (b *Bot) pump(conn *websocket.Conn) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

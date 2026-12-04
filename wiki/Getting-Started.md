@@ -29,6 +29,7 @@ go build -o paintboard-bot    ./cmd/bot
    - 测试阶段（`access_mode = "none"`）：只接受 Access Key，需同时填写洛谷 UID，由服务器换取 token；
    - 正式阶段（`access_mode = "luogu"`）：接受 paint token 或 Access Key。
 3. 页面会显示绑定状态、前景进度、当前层（前景/背景）与画板位置
+4. 测试阶段徽标下方会自动绘制一行 `paint.zzwdsj.cc.cd`（随徽标大小缩放）；正式阶段该行自动消失
 
 Token 会被持久化到 `data/` 目录，重启后自动恢复，不需要重复提交。
 
