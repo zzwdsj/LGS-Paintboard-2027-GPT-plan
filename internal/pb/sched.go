@@ -124,6 +124,7 @@ type Engine struct {
 	regOrder []int   // tile indices, heaviest first
 	posReg   []int16 // foreground position -> tile index
 	damaged  []bool  // tile lost enough pixels to hurt the picture
+	score    float64 // last VisualScore, cached by refreshDamage
 }
 
 // NewEngine assigns equal chunks to the tokens.
