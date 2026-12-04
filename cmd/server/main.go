@@ -37,14 +37,14 @@ func run() error {
 		rectRaw  = flag.String("rect", setup.Env("PB_RECT", ""), `solid rectangle test target "x,y,w,h"`)
 		colorRaw = flag.String("color", setup.Env("PB_COLOR", "#000000"), "colour for -rect")
 		bgRaw    = flag.String("bg", setup.Env("PB_BG", "#000000"), "background colour painted after the target (empty/none disables)")
-		scale    = flag.Int("scale", setup.EnvInt("PB_SCALE", 1), "integer upscale factor for -target")
+		scale    = flag.Float64("scale", setup.EnvFloat("PB_SCALE", 1), "initial scale factor for -target (below 1 shrinks, above 1 enlarges)")
 		offX     = flag.Int("x", setup.EnvInt("PB_X", -1), "target x offset (-1 = centre, auto when both x/y are -1)")
 		offY     = flag.Int("y", setup.EnvInt("PB_Y", -1), "target y offset (-1 = centre, auto when both x/y are -1)")
 		move     = flag.Duration("move", setup.EnvDuration("PB_MOVE", 180*time.Second), "auto relocation check interval (0 = stay put)")
 		moveBad  = flag.Float64("move-bad", setup.EnvFloat("PB_MOVE_BAD", 0.5), "overwrite ratio that triggers auto relocation")
 		moveStep = flag.Int("move-step", setup.EnvInt("PB_MOVE_STEP", 20), "auto placement search grid step in pixels")
 		pxToken  = flag.Int("px-per-token", setup.EnvInt("PB_PX_PER_TOKEN", 85), "foreground pixels one token should hold (0 = fixed scale)")
-		maxScale = flag.Int("max-scale", setup.EnvInt("PB_MAX_SCALE", 4), "upper bound for the automatic scale")
+		maxScale = flag.Float64("max-scale", setup.EnvFloat("PB_MAX_SCALE", 4), "upper bound for the automatic scale")
 		halo     = flag.Int("halo", setup.EnvInt("PB_HALO", 1), "ring width in cells around near-white pattern pixels (0 = none; uses the background colour when set)")
 		public   = flag.Bool("public", setup.EnvBool("PB_PUBLIC", true), "subscribe to the public board stream")
 		maxToks  = flag.Int("max-tokens", setup.EnvInt("PB_MAX_TOKENS", 0), "max tokens actively painting (0 = unlimited; access-key tokens are picked first)")
@@ -115,8 +115,8 @@ func run() error {
 		OnPaint:   store.OnPaint,
 		OnStats:   store.SetStats,
 	}
-	if autoPlace || sizing {
-		cfg.Rebuild = func(scale, x, y int) (*pb.Target, error) {
+	if autoPlace || (sizing && *rectRaw == "") {
+		cfg.Rebuild = func(scale float64, x, y int) (*pb.Target, error) {
 			return setup.BuildTarget(w, h, *target, *rectRaw, *colorRaw, *bgRaw, scale, x, y, *halo)
 		}
 		cfg.Scale = *scale
@@ -127,7 +127,7 @@ func run() error {
 		cfg.MoveBadRatio = *moveBad
 		cfg.MoveStep = *moveStep
 	}
-	if sizing {
+	if sizing && *rectRaw == "" {
 		cfg.PxPerToken = *pxToken
 	}
 	bot := pb.New(cfg)

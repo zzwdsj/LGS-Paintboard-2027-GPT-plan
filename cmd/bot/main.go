@@ -31,7 +31,7 @@ func run() error {
 		rectRaw  = flag.String("rect", setup.Env("PB_RECT", ""), `solid rectangle test target "x,y,w,h"`)
 		colorRaw = flag.String("color", setup.Env("PB_COLOR", "#000000"), "colour for -rect")
 		bgRaw    = flag.String("bg", setup.Env("PB_BG", ""), "background colour painted after the target (empty/none disables)")
-		scale    = flag.Int("scale", setup.EnvInt("PB_SCALE", 1), "integer upscale factor for -target")
+		scale    = flag.Float64("scale", setup.EnvFloat("PB_SCALE", 1), "initial scale factor for -target (below 1 shrinks)")
 		offX     = flag.Int("x", setup.EnvInt("PB_X", -1), "target x offset (-1 = centre)")
 		offY     = flag.Int("y", setup.EnvInt("PB_Y", -1), "target y offset (-1 = centre)")
 		halo     = flag.Int("halo", setup.EnvInt("PB_HALO", 1), "black outline width in cells around the target pattern (0 = none)")

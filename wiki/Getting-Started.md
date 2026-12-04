@@ -52,11 +52,11 @@ Token 会被持久化到 `data/` 目录，重启后自动恢复，不需要重�
 | `-rect` | `PB_RECT` | 空 | 纯色矩形目标 `x,y,w,h` |
 | `-color` | `PB_COLOR` | `#000000` | 矩形颜色 |
 | `-bg` | `PB_BG` | `#000000` | 画完目标后覆盖的背景色，空/`none` 关闭 |
-| `-scale` | `PB_SCALE` | `1` | 整数放大倍数 |
+| `-scale` | `PB_SCALE` | `1` | 初始缩放倍数，可小于 1（缩小）或大于 1（放大） |
 | `-x` / `-y` | `PB_X` / `PB_Y` | `-1` | 目标左上角，`-1` 自动居中 |
 | `-halo` | `PB_HALO` | `1` | 近白花纹外侧描边宽度 |
-| `-px-per-token` | `PB_PX_PER_TOKEN` | `85` | 每个 Token 负责的前景像素数（0 关闭自动缩放） |
-| `-max-scale` | `PB_MAX_SCALE` | `4` | 自动缩放上限 |
+| `-px-per-token` | `PB_PX_PER_TOKEN` | `85` | 每个 Token 负责的前景像素数；据此自动放大/缩小目标（0 关闭自动缩放） |
+| `-max-scale` | `PB_MAX_SCALE` | `4` | 自动缩放的上限 |
 | `-move` | `PB_MOVE` | `180s` | 自动搬迁检查间隔，`0` 关闭 |
 | `-move-bad` | `PB_MOVE_BAD` | `0.5` | 触发搬迁的覆盖比例 |
 | `-max-tokens` | `PB_MAX_TOKENS` | `0` | 实际参与绘制的 Token 上限，0 = 全部使用；超出时优先使用 Access Key 换来的 Token |

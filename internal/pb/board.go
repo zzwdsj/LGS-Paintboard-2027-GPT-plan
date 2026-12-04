@@ -299,6 +299,10 @@ type Target struct {
 	// guessing where it sits on the board.
 	SrcW, SrcH int
 	OffX, OffY int
+	// BasePx is the number of pattern pixels at scale 1, excluding any halo.
+	// Automatic sizing compares it with the token capacity so a thick halo at
+	// a small scale cannot skew the estimate.
+	BasePx int
 }
 
 // Len returns the number of target pixels.

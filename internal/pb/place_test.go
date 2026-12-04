@@ -1,6 +1,10 @@
 package pb
 
-import "testing"
+import (
+	"math"
+	"testing"
+	"time"
+)
 
 func TestSnapshotHeatIgnoresOwnPalette(t *testing.T) {
 	const w, h = 4, 4
@@ -139,18 +143,73 @@ func TestPickScaleMatchesTokenCount(t *testing.T) {
 	const base = 9002 // foreground pixels of the logo at scale 1
 	cases := []struct {
 		tokens int
-		want   int
+		want   float64
 	}{
-		{50, 1},  // far too few tokens for a bigger logo
-		{106, 1}, // exactly the current setup
-		{300, 2}, // twice the pixels hold twice the tokens
-		{1200, 3},
+		{1, 0.1},   // clamped to the minimum scale
+		{5, 0.22},  // fewer tokens than source pixels: shrink below 1
+		{50, 0.69}, // far too few tokens for the full-size logo
+		{106, 1},   // exactly the current setup
+		{300, 1.68},
+		{1200, 3.37},
 		{2500, 4}, // capped by maxScale
 	}
 	for _, c := range cases {
 		got := pickScale(base, float64(c.tokens*85), 4)
-		if got != c.want {
-			t.Errorf("%d tokens: scale = %d, want %d", c.tokens, got, c.want)
+		if math.Abs(got-c.want) > 0.011 {
+			t.Errorf("%d tokens: scale = %.2f, want %.2f", c.tokens, got, c.want)
 		}
+	}
+}
+
+func TestMaybeResizeMovesBothWays(t *testing.T) {
+	const w, h = 1000, 600
+	mk := func() *Target {
+		tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) {
+			if x < 10 && y < 10 {
+				return RGBA(255, 255, 255), true
+			}
+			return 0, false
+		})
+		// Pretend the source image is 100x100 at scale 1 with 100 pattern cells.
+		tgt.SrcW, tgt.SrcH, tgt.BasePx = 100, 100, 100
+		return tgt
+	}
+	cases := []struct {
+		name   string
+		start  float64
+		want   float64
+		resize bool
+	}{
+		{"grow", 1, 1.84, true},
+		{"shrink", 3, 1.84, true},
+		{"deadband", 1.8, 0, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tgt := mk()
+			rebuilt := 0.0
+			rebuild := func(scale float64, x, y int) (*Target, error) {
+				rebuilt = scale
+				return mk(), nil
+			}
+			bot := New(Config{Target: tgt, Scale: c.start, MaxScale: 4, PxPerToken: 85, Rebuild: rebuild})
+			bot.toks = []*Token{{}, {}, {}, {}}
+			bot.eng = NewEngine(tgt, bot.board, bot.toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+			bot.lastToken = time.Now().Add(-time.Hour)
+			bot.nextResize = time.Now().Add(-time.Second)
+			bot.maybeResize()
+			if !c.resize {
+				if rebuilt != 0 {
+					t.Fatalf("unexpected resize to %.2f", rebuilt)
+				}
+				return
+			}
+			if math.Abs(rebuilt-c.want) > 0.011 {
+				t.Fatalf("resized to %.2f, want %.2f", rebuilt, c.want)
+			}
+			if math.Abs(bot.scale-c.want) > 0.011 {
+				t.Fatalf("bot scale = %.2f, want %.2f", bot.scale, c.want)
+			}
+		})
 	}
 }

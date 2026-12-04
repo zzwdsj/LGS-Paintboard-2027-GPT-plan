@@ -1,10 +1,68 @@
 package setup
 
 import (
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"paintboard/internal/pb"
 )
+
+func TestBuildTargetScalesImage(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, opaque func(x, y int) bool) string {
+		img := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+		for y := 0; y < 4; y++ {
+			for x := 0; x < 4; x++ {
+				if opaque(x, y) {
+					img.Set(x, y, color.White)
+				}
+			}
+		}
+		path := filepath.Join(dir, name)
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		return path
+	}
+	all := write("all.png", func(x, y int) bool { return true })
+
+	small, err := BuildTarget(10, 10, all, "", "", "", 0.5, -1, -1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := small.ForegroundCount(); got != 4 {
+		t.Fatalf("downscale: fg = %d, want 4", got)
+	}
+	if x0, y0, x1, y1, ok := small.ForegroundBounds(); !ok || x1-x0 != 2 || y1-y0 != 2 {
+		t.Fatalf("downscale: bounds = (%d,%d)-(%d,%d), ok=%v, want 2x2", x0, y0, x1, y1, ok)
+	}
+
+	large, err := BuildTarget(20, 20, all, "", "", "", 2, -1, -1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := large.ForegroundCount(); got != 64 {
+		t.Fatalf("upscale: fg = %d, want 64", got)
+	}
+
+	line := write("line.png", func(x, y int) bool { return x == 1 })
+	thin, err := BuildTarget(10, 10, line, "", "", "", 0.5, -1, -1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := thin.ForegroundCount(); got != 2 {
+		t.Fatalf("downscale thin stroke: fg = %d, want 2", got)
+	}
+}
 
 func TestBuildTargetBackgroundLayer(t *testing.T) {
 	tgt, err := BuildTarget(4, 4, "", "0,0,2,2", "#010203", "#0e90d2", 1, -1, -1, 0)

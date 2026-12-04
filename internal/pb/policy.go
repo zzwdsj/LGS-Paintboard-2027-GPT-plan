@@ -6,8 +6,8 @@ import "time"
 // change it while the bot is running; zero fields mean "keep the current value".
 type Policy struct {
 	MaxTokens    int     `json:"max_tokens"`     // active drawing pool size, 0 = unlimited; access-key tokens are picked first
-	Scale        int     `json:"scale"`          // initial upscale factor
-	MaxScale     int     `json:"max_scale"`      // upper bound for the automatic scale
+	Scale        float64 `json:"scale"`          // initial scale factor (below 1 shrinks)
+	MaxScale     float64 `json:"max_scale"`      // upper bound for the automatic scale
 	PxPerToken   int     `json:"px_per_token"`   // foreground pixels one token should hold
 	MoveEverySec int     `json:"move_every_sec"` // 0 = never relocate
 	MoveBadRatio float64 `json:"move_bad_ratio"` // overwrite ratio that triggers a move
@@ -36,8 +36,10 @@ func (b *Bot) Policy() Policy {
 }
 
 // SetPolicy applies a runtime policy change. Values that are zero are ignored
-// so the admin form can submit a partial update. Changing the scale forces the
-// sizing pass to re-evaluate on its next tick.
+// so the admin form can submit a partial update. Editing the scale only changes
+// the configured baseline: the target is rebuilt by the automatic sizing pass
+// once the token count has settled, so one admin edit cannot cause repeated
+// rebuilds.
 func (b *Bot) SetPolicy(p Policy) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -45,18 +47,17 @@ func (b *Bot) SetPolicy(p Policy) {
 		b.limit = p.MaxTokens
 		b.reselectLocked()
 	}
+	if p.MaxScale > 0 {
+		b.cfg.MaxScale = p.MaxScale
+		if b.cfg.MaxScale < b.cfg.Scale {
+			b.cfg.MaxScale = b.cfg.Scale
+		}
+	}
 	if p.Scale > 0 {
 		if b.cfg.Scale != p.Scale {
 			b.cfg.Scale = p.Scale
 			b.nextResize = time.Now()
 		}
-		b.scale = p.Scale
-	}
-	if p.MaxScale > 0 {
-		b.cfg.MaxScale = p.MaxScale
-	}
-	if b.cfg.MaxScale < b.cfg.Scale {
-		b.cfg.MaxScale = b.cfg.Scale
 	}
 	if p.PxPerToken >= 0 {
 		b.cfg.PxPerToken = p.PxPerToken

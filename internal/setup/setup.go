@@ -12,6 +12,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -169,13 +170,13 @@ func ResolveTokens(server, uidsRaw, tokensRaw string, meta *Meta) ([][16]byte, [
 }
 
 // BuildTarget builds the target picture either from a solid rectangle or an
-// image file scaled by an integer factor. bgRaw optionally paints the rest of
+// image file scaled by an arbitrary factor (below 1 shrinks it). bgRaw optionally paints the rest of
 // the board as a background layer after the main target is complete. halo is
 // the width in cells of a ring painted around near-white parts of the pattern:
 // those pixels would otherwise merge with the white canvas. The ring uses the
 // background colour when one is set (so it blends away once the background is
 // painted) and falls back to black.
-func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, yOff, halo int) (*pb.Target, error) {
+func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64, xOff, yOff, halo int) (*pb.Target, error) {
 	var bgCol uint32
 	hasBG := false
 	switch strings.ToLower(strings.TrimSpace(bgRaw)) {
@@ -215,6 +216,7 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, y
 			return 0, false
 		})
 		t.SrcW, t.SrcH, t.OffX, t.OffY = rw, rh, x, y
+		t.BasePx = rw * rh
 		return t, nil
 	}
 	if path == "" {
@@ -230,11 +232,22 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, y
 	if err != nil {
 		return nil, err
 	}
-	if scale < 1 {
+	if scale <= 0 {
 		scale = 1
 	}
+	if scale < 0.05 {
+		scale = 0.05
+	}
 	b := img.Bounds()
-	iw, ih := b.Dx()*scale, b.Dy()*scale
+	sw, sh := b.Dx(), b.Dy()
+	iw := int(math.Round(float64(sw) * scale))
+	ih := int(math.Round(float64(sh) * scale))
+	if iw < 1 {
+		iw = 1
+	}
+	if ih < 1 {
+		ih = 1
+	}
 	if xOff < 0 {
 		xOff = (w - iw) / 2
 	}
@@ -243,27 +256,33 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, y
 	}
 	grid := make([]uint32, w*h)
 	mask := make([]bool, w*h)
-	for y := 0; y < b.Dy(); y++ {
-		for x := 0; x < b.Dx(); x++ {
-			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			if a < 0x8000 {
+	// Nearest-neighbour resampling. Each destination cell samples its source
+	// rectangle, so an integer upscale is exactly block replication while a
+	// downscale still keeps thin strokes (any covered pixel is a candidate).
+	for dy := 0; dy < ih; dy++ {
+		sy0, sy1 := dy*sh/ih, (dy+1)*sh/ih
+		if sy1 <= sy0 {
+			sy1 = sy0 + 1
+		}
+		py := yOff + dy
+		if py < 0 || py >= h {
+			continue
+		}
+		for dx := 0; dx < iw; dx++ {
+			sx0, sx1 := dx*sw/iw, (dx+1)*sw/iw
+			if sx1 <= sx0 {
+				sx1 = sx0 + 1
+			}
+			col, ok := sampleCell(img, b, sx0, sy0, sx1, sy1)
+			if !ok {
 				continue
 			}
-			col := pb.RGBA(uint8(r>>8), uint8(g>>8), uint8(bl>>8))
-			for dy := 0; dy < scale; dy++ {
-				py := yOff + y*scale + dy
-				if py < 0 || py >= h {
-					continue
-				}
-				for dx := 0; dx < scale; dx++ {
-					px := xOff + x*scale + dx
-					if px < 0 || px >= w {
-						continue
-					}
-					grid[py*w+px] = col
-					mask[py*w+px] = true
-				}
+			px := xOff + dx
+			if px < 0 || px >= w {
+				continue
 			}
+			grid[py*w+px] = col
+			mask[py*w+px] = true
 		}
 	}
 	haloCol := pb.RGBA(0, 0, 0)
@@ -276,7 +295,45 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale, xOff, y
 		return grid[i], mask[i]
 	})
 	t.SrcW, t.SrcH, t.OffX, t.OffY = b.Dx(), b.Dy(), xOff, yOff
+	t.BasePx = countOpaque(img, b)
 	return t, nil
+}
+
+// countOpaque returns how many source pixels are opaque. It is independent of
+// the scale and of the halo, so it is a stable baseline for automatic sizing.
+func countOpaque(img image.Image, b image.Rectangle) int {
+	n := 0
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if _, _, _, a := img.At(x, y).RGBA(); a >= 0x8000 {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// sampleCell returns the opaque source pixel nearest the centre of the source
+// rectangle [sx0,sx1) x [sy0,sy1). Choosing the nearest opaque pixel keeps
+// thin strokes visible when the image is downscaled.
+func sampleCell(img image.Image, b image.Rectangle, sx0, sy0, sx1, sy1 int) (uint32, bool) {
+	cx, cy := (sx0+sx1)/2, (sy0+sy1)/2
+	var best uint32
+	bestD := -1
+	for y := sy0; y < sy1; y++ {
+		for x := sx0; x < sx1; x++ {
+			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			if a < 0x8000 {
+				continue
+			}
+			d := (x-cx)*(x-cx) + (y-cy)*(y-cy)
+			if bestD < 0 || d < bestD {
+				bestD = d
+				best = pb.RGBA(uint8(r>>8), uint8(g>>8), uint8(bl>>8))
+			}
+		}
+	}
+	return best, bestD >= 0
 }
 
 // addHalo covers cells within halo cells of a near-white pattern pixel with

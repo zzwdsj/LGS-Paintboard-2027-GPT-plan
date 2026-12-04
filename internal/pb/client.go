@@ -52,7 +52,7 @@ type Stats struct {
 	FgDone  int
 	FgTotal int
 	Layer   int
-	Scale   int
+	Scale   float64
 }
 
 // Config configures a Bot.
@@ -81,19 +81,20 @@ type Config struct {
 	// together with MoveEvery, the bot automatically relocates the picture when
 	// the current area keeps being overwritten. When PxPerToken is positive the
 	// bot also re-sizes the picture to match the number of tokens.
-	Rebuild      func(scale, x, y int) (*Target, error)
+	Rebuild      func(scale float64, x, y int) (*Target, error)
 	MoveEvery    time.Duration // 0 disables automatic relocation
 	MoveBadRatio float64       // overwrite ratio that triggers a move
 	MoveStep     int           // placement search grid step in pixels
 	MoveMargin   int           // placement margin from the board edge
 
-	// Token-count based sizing. Scale is the initial upscale factor,
-	// PxPerToken the number of foreground pixels one token can hold, and
-	// MaxScale a hard upper bound. Resizes are rare by design: the token count
-	// must settle and a large change must be needed before the target is rebuilt.
-	Scale      int
+	// Token-count based sizing. Scale is the initial image scale (below 1
+	// shrinks the source), PxPerToken the number of foreground pixels one token
+	// can hold, and MaxScale a hard upper bound. Resizes are rare by design: the
+	// token count must settle and a large change must be needed before the
+	// target is rebuilt.
+	Scale      float64
 	PxPerToken int
-	MaxScale   int
+	MaxScale   float64
 }
 
 // Bot keeps one WebSocket connection alive and paints the target picture.
@@ -127,7 +128,7 @@ type Bot struct {
 	moveStreak int
 
 	// Token-count based sizing state.
-	scale      int
+	scale      float64
 	lastToken  time.Time
 	lastResize time.Time
 	resizes    int
@@ -162,6 +163,11 @@ const (
 	resizeCooldown   = 10 * time.Minute
 	maxResizes       = 3
 	resizeMinRatio   = 1.5
+
+	// minScale stops the automatic shrink before the picture becomes a few
+	// unreadable pixels. The image may be scaled below its source size when
+	// there are too few tokens.
+	minScale = 0.1
 )
 
 type recordKind uint8
@@ -214,11 +220,11 @@ func New(cfg Config) *Bot {
 	if cfg.Rebuild != nil && cfg.MoveEvery > 0 {
 		b.initialPos = true
 	}
-	if cfg.Scale < 1 {
+	if cfg.Scale <= 0 {
 		b.cfg.Scale = 1
 	}
-	if cfg.MaxScale < cfg.Scale {
-		b.cfg.MaxScale = cfg.Scale
+	if cfg.MaxScale < b.cfg.Scale {
+		b.cfg.MaxScale = b.cfg.Scale
 	}
 	b.scale = b.cfg.Scale
 	b.lastToken = time.Now()
@@ -788,7 +794,7 @@ func (b *Bot) maybeRelocate(initial bool) {
 	}
 	tgt, err := b.cfg.Rebuild(b.scale, p.X, p.Y)
 	if err != nil {
-		b.log.Printf("place: rebuild at (%d,%d) scale %d: %v", p.X, p.Y, b.scale, err)
+		b.log.Printf("place: rebuild at (%d,%d) scale %.2f: %v", p.X, p.Y, b.scale, err)
 		return
 	}
 	if tgt.W != b.board.W || tgt.H != b.board.H {
@@ -843,20 +849,22 @@ func (b *Bot) foregroundProgressLocked() (done, total int) {
 	return done, end
 }
 
-// pickScale returns the integer scale whose foreground pixel count best matches
-// the token capacity, in log space so over- and under-sizing are symmetric.
-func pickScale(baseFg, capacity float64, maxScale int) int {
-	if baseFg <= 0 || capacity <= 0 || maxScale < 1 {
+// pickScale returns the scale whose foreground pixel count best matches the
+// token capacity. Unlike an integer upscale it may fall below 1 when there are
+// not enough tokens for the source image. The caller applies a deadband so a
+// small change never triggers a rebuild.
+func pickScale(baseFg, capacity, maxScale float64) float64 {
+	if baseFg <= 0 || capacity <= 0 || maxScale <= 0 {
 		return 1
 	}
-	best, bestErr := 1, math.MaxFloat64
-	for s := 1; s <= maxScale; s++ {
-		e := math.Abs(math.Log(float64(s*s) * baseFg / capacity))
-		if e < bestErr {
-			best, bestErr = s, e
-		}
+	s := math.Sqrt(capacity / baseFg)
+	if s < minScale {
+		s = minScale
 	}
-	return best
+	if s > maxScale {
+		s = maxScale
+	}
+	return math.Round(s*100) / 100
 }
 
 // maybeResize re-sizes the picture when the token count no longer matches it.
@@ -899,7 +907,11 @@ func (b *Bot) maybeResize() {
 		minRatio = 2.0
 	}
 	if time.Since(b.lastToken) < settle {
-		return
+		// The first sizing pass may react immediately to the token count we
+		// start with, before any paint is wasted on a badly sized target.
+		if b.resizes > 0 || b.eng.PaintsOK > 0 {
+			return
+		}
 	}
 	if b.resizes >= maxResizes {
 		return
@@ -908,34 +920,37 @@ func (b *Bot) maybeResize() {
 		return
 	}
 	cur := b.scale
-	if cur < 1 {
-		cur = 1
+	if cur < minScale {
+		cur = minScale
 	}
 	fgCur := b.tgt.ForegroundCount()
 	if fgCur <= 0 {
 		return
 	}
-	base := float64(fgCur) / float64(cur*cur) // foreground pixels at scale 1
+	base := float64(b.tgt.BasePx)
+	if base <= 0 {
+		base = float64(fgCur) / (cur * cur) // fall back for hand-built targets
+	}
 	capacity := float64(n) * float64(pxPerToken)
 	maxScale := b.cfg.MaxScale
 	if maxScale < cur {
 		maxScale = cur
 	}
-	maxFit := b.board.W / b.tgt.SrcW
-	if v := b.board.H / b.tgt.SrcH; v < maxFit {
+	maxFit := float64(b.board.W) / float64(b.tgt.SrcW)
+	if v := float64(b.board.H) / float64(b.tgt.SrcH); v < maxFit {
 		maxFit = v
 	}
-	if maxFit < 1 {
-		maxFit = 1
+	if maxFit < minScale {
+		maxFit = minScale
 	}
 	if maxScale > maxFit {
 		maxScale = maxFit
 	}
 	best := pickScale(base, capacity, maxScale)
-	if best == cur {
+	if math.Abs(best-cur) < 0.005 {
 		return
 	}
-	ratio := float64(best*best) / float64(cur*cur)
+	ratio := (best * best) / (cur * cur)
 	if ratio < minRatio && ratio > 1/minRatio {
 		return // change too small to be worth a rebuild
 	}
@@ -944,10 +959,10 @@ func (b *Bot) maybeResize() {
 		return // do not throw away visible progress just to enlarge
 	}
 	offX, offY := b.tgt.OffX, b.tgt.OffY
-	if maxX := b.board.W - b.tgt.SrcW*best; offX > maxX {
+	if maxX := b.board.W - int(math.Round(float64(b.tgt.SrcW)*best)); offX > maxX {
 		offX = maxX
 	}
-	if maxY := b.board.H - b.tgt.SrcH*best; offY > maxY {
+	if maxY := b.board.H - int(math.Round(float64(b.tgt.SrcH)*best)); offY > maxY {
 		offY = maxY
 	}
 	if offX < 0 {
@@ -958,14 +973,14 @@ func (b *Bot) maybeResize() {
 	}
 	tgt, err := b.cfg.Rebuild(best, offX, offY)
 	if err != nil {
-		b.log.Printf("resize: rebuild scale %d at (%d,%d): %v", best, offX, offY, err)
+		b.log.Printf("resize: rebuild scale %.2f at (%d,%d): %v", best, offX, offY, err)
 		return
 	}
 	if tgt.W != b.board.W || tgt.H != b.board.H {
 		b.log.Printf("resize: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
 		return
 	}
-	b.log.Printf("resize: scale %d -> %d (%d tokens, %d px/token, fg %d -> %d px)", cur, best, n, pxPerToken, fgCur, tgt.ForegroundCount())
+	b.log.Printf("resize: scale %.2f -> %.2f (%d tokens, %d px/token, fg %d -> %d px)", cur, best, n, pxPerToken, fgCur, tgt.ForegroundCount())
 	b.tgt = tgt
 	b.eng.SetTarget(tgt)
 	b.board.ResetLive()
