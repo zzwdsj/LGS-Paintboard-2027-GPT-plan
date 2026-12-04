@@ -301,6 +301,69 @@ func TestMaybeResizeRespectsCrowdedTerrain(t *testing.T) {
 	}
 }
 
+func TestForceRelocateLeavesCurrentSpot(t *testing.T) {
+	const w, h = 200, 200
+	tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) {
+		return RGBA(255, 255, 255), x < 10 && y < 10
+	})
+	var gotX, gotY int
+	rebuilds := 0
+	bot := New(Config{
+		Target: tgt, Scale: 1, MaxScale: 4, PxPerToken: 85,
+		MoveStep: 20, MoveMargin: 8,
+		Rebuild: func(scale float64, x, y int) (*Target, error) {
+			rebuilds++
+			gotX, gotY = x, y
+			return tgt, nil
+		},
+	})
+	x0, y0, _, _, ok := tgt.ForegroundBounds()
+	if !ok {
+		t.Fatal("target has no foreground")
+	}
+	if !bot.ForceRelocate() {
+		t.Fatal("force relocate should rebuild the picture")
+	}
+	if rebuilds != 1 {
+		t.Fatalf("rebuilds = %d, want 1", rebuilds)
+	}
+	if gotX == x0 && gotY == y0 {
+		t.Fatalf("force relocate kept the current spot (%d,%d)", gotX, gotY)
+	}
+}
+
+func TestForceResizeIgnoresThrottleAndBudget(t *testing.T) {
+	const w, h = 200, 200
+	tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) {
+		return RGBA(255, 255, 255), x < 10 && y < 10
+	})
+	tgt.SrcW, tgt.SrcH, tgt.BasePx = 100, 100, 100
+	rebuilt := -1.0
+	bot := New(Config{
+		Target: tgt, Scale: 1, MaxScale: 4, PxPerToken: 85,
+		Rebuild: func(scale float64, x, y int) (*Target, error) {
+			rebuilt = scale
+			return tgt, nil
+		},
+	})
+	bot.toks = []*Token{{}, {}, {}, {}}
+	// The automatic path would refuse right now: it just resized and already
+	// spent the whole budget.
+	bot.lastResize = time.Now()
+	bot.resizes = maxResizes
+	if !bot.ForceResize() {
+		t.Fatal("force resize should rebuild the picture")
+	}
+	// Four tokens sustain 329 px on quiet terrain, so the 100 px base picture
+	// grows to sqrt(3.29) ≈ 1.81.
+	if math.Abs(rebuilt-1.81) > 0.02 {
+		t.Fatalf("rebuilt at scale %.2f, want 1.81", rebuilt)
+	}
+	if math.Abs(bot.scale-rebuilt) > 1e-9 {
+		t.Fatalf("bot scale = %.2f, rebuilt at %.2f", bot.scale, rebuilt)
+	}
+}
+
 func TestRelocateOnlyWhenTerrainCannotContinue(t *testing.T) {
 	const w, h = 200, 200
 	white := RGBA(255, 255, 255)

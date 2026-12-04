@@ -41,7 +41,7 @@ func TestAdminTestClaimBulk(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	srv, err := NewServer(store, bot, logger, upstream.URL, "")
+	srv, err := NewServer(store, bot, logger, upstream.URL, "test-password")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestAdminTestClaimBulk(t *testing.T) {
 		return w
 	}
 
-	if w := post("10.0.0.1:1", `{"count":2,"uid":100}`); w.Code != http.StatusAccepted {
+	if w := post("10.0.0.1:1", `{"count":2,"uid":100,"password":"test-password"}`); w.Code != http.StatusAccepted {
 		t.Fatalf("start status = %d body=%s", w.Code, w.Body.String())
 	}
 	deadline := time.Now().Add(10 * time.Second)
@@ -84,11 +84,11 @@ func TestAdminTestClaimBulk(t *testing.T) {
 	}
 
 	// Bad counts and the formal phase are rejected before any claim.
-	if w := post("10.0.0.2:1", `{"count":0,"uid":1}`); w.Code != http.StatusBadRequest {
+	if w := post("10.0.0.2:1", `{"count":0,"uid":1,"password":"test-password"}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("zero count = %d", w.Code)
 	}
 	mode = "key"
-	if w := post("10.0.0.3:1", `{"count":1,"uid":1}`); w.Code != http.StatusBadRequest {
+	if w := post("10.0.0.3:1", `{"count":1,"uid":1,"password":"test-password"}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("non-test phase = %d body=%s", w.Code, w.Body.String())
 	}
 }

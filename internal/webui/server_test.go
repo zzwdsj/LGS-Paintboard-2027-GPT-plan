@@ -597,8 +597,25 @@ func TestAdminAuthAndPolicy(t *testing.T) {
 		t.Fatalf("session = %s", w.Body.String())
 	}
 
+	// High-impact actions must re-check the admin password.
+	if w := authed("POST", "/admin/api/relocate", "{}"); w.Code != http.StatusForbidden {
+		t.Fatalf("relocate without password = %d", w.Code)
+	}
+	if w := authed("POST", "/admin/api/relocate", `{"password":"wrong"}`); w.Code != http.StatusForbidden {
+		t.Fatalf("relocate with wrong password = %d", w.Code)
+	}
+	if w := authed("POST", "/admin/api/relocate", `{"password":"test-password"}`); w.Code != http.StatusOK {
+		t.Fatalf("relocate = %d body=%s", w.Code, w.Body.String())
+	}
+	if w := authed("POST", "/admin/api/resize", `{"password":"wrong"}`); w.Code != http.StatusForbidden {
+		t.Fatalf("resize with wrong password = %d", w.Code)
+	}
+	if w := authed("POST", "/admin/api/resize", `{"password":"test-password"}`); w.Code != http.StatusOK {
+		t.Fatalf("resize = %d body=%s", w.Code, w.Body.String())
+	}
+
 	// Policy updates apply to the running bot and persist.
-	w = authed("POST", "/admin/api/policy", `{"max_tokens":7,"scale":2,"max_scale":5,"px_per_token":12,"move_every_sec":120,"move_bad_ratio":0.6,"move_step":16,"move_margin":4}`)
+	w = authed("POST", "/admin/api/policy", `{"password":"test-password","max_tokens":7,"scale":2,"max_scale":5,"px_per_token":12,"move_every_sec":120,"move_bad_ratio":0.6,"move_step":16,"move_margin":4}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("policy = %d body=%s", w.Code, w.Body.String())
 	}
@@ -613,6 +630,10 @@ func TestAdminAuthAndPolicy(t *testing.T) {
 	// Adding then deleting a token also drops it from the bot.
 	secret := tokenHex(0x7e)
 	w = authed("POST", "/admin/api/tokens", `{"tokens":["`+secret+`"]}`)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("admin add without password = %d body=%s", w.Code, w.Body.String())
+	}
+	w = authed("POST", "/admin/api/tokens", `{"password":"test-password","tokens":["`+secret+`"]}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("admin add = %d body=%s", w.Code, w.Body.String())
 	}
@@ -629,7 +650,7 @@ func TestAdminAuthAndPolicy(t *testing.T) {
 		t.Fatalf("admin tokens = %+v", list)
 	}
 	id := list.Tokens[0].ID
-	if w := authed("DELETE", "/admin/api/tokens/item?id="+id, ""); w.Code != http.StatusOK {
+	if w := authed("DELETE", "/admin/api/tokens/item?id="+id, `{"password":"test-password"}`); w.Code != http.StatusOK {
 		t.Fatalf("admin delete = %d body=%s", w.Code, w.Body.String())
 	}
 	if _, total := bot.Bound(); total != 0 {
@@ -699,7 +720,7 @@ func TestAdminAuthAndPolicy(t *testing.T) {
 		t.Fatalf("log by key = %+v", keyLog)
 	}
 
-	if w := authed("DELETE", "/admin/api/keys?key=admin-visible-key", ""); w.Code != http.StatusOK {
+	if w := authed("DELETE", "/admin/api/keys?key=admin-visible-key", `{"password":"test-password"}`); w.Code != http.StatusOK {
 		t.Fatalf("delete key = %d", w.Code)
 	}
 	if store.KeyCount() != 1 {

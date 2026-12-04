@@ -6,7 +6,9 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -288,6 +290,94 @@ func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// adminActionBody is implemented by admin request bodies that must re-check the
+// administrator password before the action runs.
+type adminActionBody interface {
+	adminPassword() string
+}
+
+type actionPasswordRequest struct {
+	Password string `json:"password"`
+}
+
+func (a *actionPasswordRequest) adminPassword() string { return a.Password }
+
+type adminPolicyRequest struct {
+	pb.Policy
+	Password string `json:"password"`
+}
+
+func (a *adminPolicyRequest) adminPassword() string { return a.Password }
+
+type adminTokensRequest struct {
+	Tokens   []string `json:"tokens"`
+	Token    string   `json:"token"`
+	Password string   `json:"password"`
+}
+
+func (a *adminTokensRequest) adminPassword() string { return a.Password }
+
+type testClaimRequest struct {
+	Count    int    `json:"count"`
+	UID      uint32 `json:"uid"`
+	Password string `json:"password"`
+}
+
+func (a *testClaimRequest) adminPassword() string { return a.Password }
+
+// decodeAction decodes a high-impact admin request and verifies the password
+// the user re-entered. It writes the error response and reports false when the
+// action must not run.
+func (s *Server) decodeAction(w http.ResponseWriter, r *http.Request, dst adminActionBody, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+		return false
+	}
+	pass := dst.adminPassword()
+	if pass == "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "请输入管理员密码"})
+		return false
+	}
+	if !s.admin.check(pass) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "密码错误"})
+		return false
+	}
+	return true
+}
+
+// handleAdminRelocate forces an immediate relocation after re-checking the
+// admin password.
+func (s *Server) handleAdminRelocate(w http.ResponseWriter, r *http.Request) {
+	var req actionPasswordRequest
+	if !s.decodeAction(w, r, &req, 4<<10) {
+		return
+	}
+	moved := s.bot.ForceRelocate()
+	msg := "已按当前地形重新选择位置"
+	if !moved {
+		msg = "当前位置已是最优，未移动"
+	}
+	s.log.Printf("admin: force relocate moved=%v", moved)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "moved": moved, "message": msg})
+}
+
+// handleAdminResize forces an immediate resize after re-checking the admin
+// password.
+func (s *Server) handleAdminResize(w http.ResponseWriter, r *http.Request) {
+	var req actionPasswordRequest
+	if !s.decodeAction(w, r, &req, 4<<10) {
+		return
+	}
+	resized := s.bot.ForceResize()
+	msg := "已按当前 token 数量重新调整大小"
+	if !resized {
+		msg = "当前大小已与 token 数量匹配，未调整"
+	}
+	s.log.Printf("admin: force resize resized=%v", resized)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resized": resized, "message": msg})
+}
+
 // handleAdminOverview aggregates the numbers shown at the top of the admin page.
 func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	st, _ := s.store.Stats()
@@ -323,10 +413,8 @@ func (s *Server) handleAdminTokens(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{"tokens": s.store.Tokens(), "count": s.store.TokenCount()})
 	case http.MethodPost:
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		var req submitRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+		var req adminTokensRequest
+		if !s.decodeAction(w, r, &req, 1<<20) {
 			return
 		}
 		raw := req.Tokens
@@ -356,6 +444,10 @@ func (s *Server) handleAdminTokens(w http.ResponseWriter, r *http.Request) {
 
 // handleAdminTokenItem deletes one token by id.
 func (s *Server) handleAdminTokenItem(w http.ResponseWriter, r *http.Request) {
+	var req actionPasswordRequest
+	if !s.decodeAction(w, r, &req, 4<<10) {
+		return
+	}
 	id := r.URL.Query().Get("id")
 	if id == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少 id"})
@@ -376,6 +468,10 @@ func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{"keys": s.store.KeyDetails(), "count": s.store.KeyCount()})
 	case http.MethodDelete:
+		var req actionPasswordRequest
+		if !s.decodeAction(w, r, &req, 4<<10) {
+			return
+		}
 		key := r.URL.Query().Get("key")
 		if key == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少 key"})
@@ -395,13 +491,11 @@ func (s *Server) handleAdminPolicy(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, s.bot.Policy())
 	case http.MethodPost:
-		r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
-		var p pb.Policy
-		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+		var req adminPolicyRequest
+		if !s.decodeAction(w, r, &req, 8<<10) {
 			return
 		}
-		s.bot.SetPolicy(p)
+		s.bot.SetPolicy(req.Policy)
 		cur := s.bot.Policy()
 		if err := s.store.SavePolicy(cur); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "策略已应用但保存失败：" + err.Error()})
@@ -414,6 +508,10 @@ func (s *Server) handleAdminPolicy(w http.ResponseWriter, r *http.Request) {
 
 // handleAdminReclaim re-claims tokens for every stored access key.
 func (s *Server) handleAdminReclaim(w http.ResponseWriter, r *http.Request) {
+	var req actionPasswordRequest
+	if !s.decodeAction(w, r, &req, 4<<10) {
+		return
+	}
 	results, err := s.reclaimKeys()
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
@@ -516,13 +614,8 @@ func (s *Server) handleAdminTestClaim(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "操作过于频繁，请稍后再试"})
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
-		var req struct {
-			Count int    `json:"count"`
-			UID   uint32 `json:"uid"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+		var req testClaimRequest
+		if !s.decodeAction(w, r, &req, 4<<10) {
 			return
 		}
 		if req.Count < 1 || req.Count > maxTestClaim {

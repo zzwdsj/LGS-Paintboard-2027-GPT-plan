@@ -1116,6 +1116,149 @@ func (b *Bot) maybeResize() {
 	b.nextMove = time.Now().Add(moveEvery)
 }
 
+// ForceRelocate moves the picture to the best spot right now, ignoring the
+// throttling and "is the current spot bad enough" heuristics used by the
+// background survey. The size is kept. It reports whether the picture moved.
+func (b *Bot) ForceRelocate() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cfg.Rebuild == nil || b.tgt == nil {
+		return false
+	}
+	x0, y0, x1, y1, ok := b.tgt.ForegroundBounds()
+	if !ok {
+		return false
+	}
+	iw, ih := x1-x0, y1-y0
+	opt := PlacementOptions{
+		BoardW:       b.board.W,
+		BoardH:       b.board.H,
+		ImgW:         iw,
+		ImgH:         ih,
+		Step:         b.cfg.MoveStep,
+		Margin:       b.cfg.MoveMargin,
+		CurrentX:     x0,
+		CurrentY:     y0,
+		AvoidCurrent: true,
+	}
+	b.board.DecayHeat()
+	area := b.tokenAreaLocked()
+	key := BuildKeyWeights(b.tgt)
+	p := BestTerrainPlacement(b.board, opt, key, area)
+	if p.X == x0 && p.Y == y0 {
+		b.log.Printf("force-relocate: logo already at the best spot (%d,%d)", x0, y0)
+		return false
+	}
+	scale := b.scale
+	tgt, err := b.cfg.Rebuild(scale, p.X, p.Y)
+	if err != nil {
+		b.log.Printf("force-relocate: rebuild at (%d,%d) scale %.2f: %v", p.X, p.Y, scale, err)
+		return false
+	}
+	if tgt.W != b.board.W || tgt.H != b.board.H {
+		b.log.Printf("force-relocate: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
+		return false
+	}
+	b.log.Printf("force-relocate: logo (%d,%d) -> (%d,%d), scale %.2f", x0, y0, p.X, p.Y, scale)
+	b.tgt = tgt
+	if b.eng != nil {
+		b.eng.SetTarget(tgt)
+	}
+	b.board.ResetLive()
+	b.initialPos = false
+	b.badStreak, b.moveStreak = 0, 0
+	interval := b.cfg.MoveEvery
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	if b.strict {
+		interval *= 3
+	}
+	b.nextMove = time.Now().Add(interval)
+	return true
+}
+
+// ForceResize rebuilds the picture right now at the size the current tokens and
+// surrounding terrain can sustain, ignoring the settle period, cooldown and
+// resize budget. It reports whether the picture was rebuilt.
+func (b *Bot) ForceResize() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cfg.Rebuild == nil || b.cfg.PxPerToken <= 0 || b.tgt == nil {
+		return false
+	}
+	if b.eng != nil && b.eng.Phase() != 0 {
+		return false // background covers the whole board; resizing is pointless
+	}
+	n := len(b.toks)
+	if n == 0 || b.tgt.SrcW <= 0 || b.tgt.SrcH <= 0 {
+		return false
+	}
+	capacity := b.tokenAreaLocked()
+	if capacity <= 0 {
+		return false
+	}
+	if x0, y0, x1, y1, ok := b.tgt.ForegroundBounds(); ok {
+		occ := b.board.Occupancy()
+		wx0, wy0, wx1, wy1 := terrainWindow(x0, y0, x1-x0, y1-y0, b.board.W, b.board.H)
+		terr := b.board.TerrainAt(wx0, wy0, wx1-wx0, wy1-wy0, occ)
+		if v := terr.Capacity(capacity); v < capacity {
+			capacity = v
+		}
+	}
+	cur := b.scale
+	if cur < minScale {
+		cur = minScale
+	}
+	best := b.scaleForCapacityLocked(capacity)
+	if math.Abs(best-cur) < 0.005 {
+		b.log.Printf("force-resize: scale %.2f already matches %d tokens", cur, n)
+		return false
+	}
+	offX, offY := b.tgt.OffX, b.tgt.OffY
+	if maxX := b.board.W - int(math.Round(float64(b.tgt.SrcW)*best)); offX > maxX {
+		offX = maxX
+	}
+	if maxY := b.board.H - int(math.Round(float64(b.tgt.SrcH)*best)); offY > maxY {
+		offY = maxY
+	}
+	if offX < 0 {
+		offX = 0
+	}
+	if offY < 0 {
+		offY = 0
+	}
+	tgt, err := b.cfg.Rebuild(best, offX, offY)
+	if err != nil {
+		b.log.Printf("force-resize: rebuild scale %.2f at (%d,%d): %v", best, offX, offY, err)
+		return false
+	}
+	if tgt.W != b.board.W || tgt.H != b.board.H {
+		b.log.Printf("force-resize: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
+		return false
+	}
+	b.log.Printf("force-resize: scale %.2f -> %.2f (%d tokens, capacity %.0f px)", cur, best, n, capacity)
+	b.tgt = tgt
+	if b.eng != nil {
+		b.eng.SetTarget(tgt)
+	}
+	b.board.ResetLive()
+	b.scale = best
+	b.lastResize = time.Now()
+	b.resizes++
+	b.badStreak, b.moveStreak = 0, 0
+	b.sizePending = false
+	moveEvery := b.cfg.MoveEvery
+	if moveEvery <= 0 {
+		moveEvery = time.Minute
+	}
+	if b.strict {
+		moveEvery *= 3
+	}
+	b.nextMove = time.Now().Add(moveEvery)
+	return true
+}
+
 // RefreshTarget rebuilds the picture at its current scale and offset. It is
 // used when the target itself changes (for example the test-phase caption is
 // dropped once the official event starts) and therefore has to reset progress.

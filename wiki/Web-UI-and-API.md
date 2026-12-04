@@ -115,10 +115,29 @@ curl -b jar.txt https://<站点>/admin/api/tokens
 | `DELETE` | `/admin/api/tokens/item?id=…` | 删除单个 Token |
 | `GET` / `DELETE` | `/admin/api/keys?key=…` | 列出 / 删除 Access Key |
 | `GET` / `POST` | `/admin/api/policy` | 读取 / 修改运行策略 |
+| `POST` | `/admin/api/relocate` | 立即更新位置（按当前地形重新选点） |
+| `POST` | `/admin/api/resize` | 立即更新大小（按当前 Token 数量重新定型） |
 | `POST` | `/admin/api/reclaim` | 手动触发重新换取 |
 | `GET` / `POST` | `/admin/api/test-claim` | 查询 / 启动测试阶段批量申请 Token |
 | `GET` | `/admin/api/logs?token=…` | 查询绑定与绘制日志 |
 | `GET` | `/admin/api/lookup?q=…` | 按 token 或 Access Key 反查 |
+
+### 二次密码验证
+
+影响较大的操作除了登录 cookie 外，还必须在请求体里再次携带管理密码，密码错误返回 403：
+
+- 立即更新位置、立即更新大小
+- 修改运行策略
+- 批量添加 / 删除 Token
+- 删除 Access Key、重新换取
+- 测试阶段批量申请 Token
+
+```bash
+curl -b jar.txt -X POST -H 'Content-Type: application/json' \
+  -d '{"password":"<管理密码>"}' https://<站点>/admin/api/relocate
+```
+
+`relocate` / `resize` 会立即重建画面并清零当前进度，返回 `{"ok":true,"moved":…,"message":…}`（`resize` 对应 `resized`）。
 
 ### 测试阶段批量申请
 
@@ -126,7 +145,7 @@ curl -b jar.txt https://<站点>/admin/api/tokens
 
 ```bash
 curl -b jar.txt -X POST -H 'Content-Type: application/json' \
-  -d '{"uid":1,"count":10}' https://<站点>/admin/api/test-claim
+  -d '{"uid":1,"count":10,"password":"<管理密码>"}' https://<站点>/admin/api/test-claim
 
 curl -b jar.txt https://<站点>/admin/api/test-claim   # 查询进度
 ```

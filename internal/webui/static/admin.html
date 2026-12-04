@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>管理后台 · 洛谷冬日画板GPT计划</title>
 <meta name="robots" content="noindex, nofollow">
-<link rel="stylesheet" href="/admin.css?v=3">
+<link rel="stylesheet" href="/admin.css?v=4">
 <link rel="icon" href="/target.png">
 </head>
 <body>
@@ -51,6 +51,12 @@
         <div><dt>画布位置</dt><dd id="ov-pos">–</dd></div>
         <div><dt>前景进度</dt><dd id="ov-progress">–</dd></div>
       </dl>
+      <div class="overview-actions">
+        <button class="primary" id="force-relocate">立即更新位置</button>
+        <button class="primary" id="force-resize">立即更新大小</button>
+        <span class="policy-msg" id="overview-action-msg"></span>
+      </div>
+      <p class="hint" style="margin:12px 0 0">立即更新位置会按当前地形重新选点，立即更新大小会按当前 token 数量重新定型；两者都会重建画面并清零当前进度，操作前需要再次输入管理员密码。</p>
     </section>
 
     <section class="section">
@@ -216,6 +222,19 @@
   </main>
 </div>
 
-<script src="/admin.js?v=3"></script>
+<div class="modal hidden" id="confirm-modal">
+  <div class="modal-box">
+    <h3>需要验证</h3>
+    <p class="hint" id="confirm-desc">请输入管理员密码以继续。</p>
+    <input id="confirm-password" type="password" autocomplete="current-password" placeholder="管理员密码">
+    <div class="login-error" id="confirm-error"></div>
+    <div class="modal-actions">
+      <button class="ghost" id="confirm-cancel" type="button">取消</button>
+      <button class="primary" id="confirm-ok" type="button">确认</button>
+    </div>
+  </div>
+</div>
+
+<script src="/admin.js?v=4"></script>
 </body>
 </html>

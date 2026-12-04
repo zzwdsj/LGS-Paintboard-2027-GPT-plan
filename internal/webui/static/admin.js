@@ -95,6 +95,50 @@ $("#logout-btn").addEventListener("click", async () => {
   showLogin();
 });
 
+/* ---------- password confirmation ---------- */
+
+let passwordResolve = null;
+
+function askPassword(desc) {
+  return new Promise((resolve) => {
+    passwordResolve = resolve;
+    $("#confirm-desc").textContent = desc;
+    $("#confirm-error").textContent = "";
+    $("#confirm-password").value = "";
+    $("#confirm-modal").classList.remove("hidden");
+    setTimeout(() => $("#confirm-password").focus(), 0);
+  });
+}
+
+function answerPassword(value) {
+  $("#confirm-modal").classList.add("hidden");
+  $("#confirm-password").value = "";
+  const resolve = passwordResolve;
+  passwordResolve = null;
+  if (resolve) resolve(value);
+}
+
+function submitPassword() {
+  const v = $("#confirm-password").value;
+  if (!v) {
+    $("#confirm-error").textContent = "请输入管理员密码";
+    return;
+  }
+  answerPassword(v);
+}
+
+$("#confirm-ok").addEventListener("click", submitPassword);
+$("#confirm-cancel").addEventListener("click", () => answerPassword(null));
+$("#confirm-password").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    submitPassword();
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    answerPassword(null);
+  }
+});
+
 /* ---------- overview ---------- */
 
 async function loadOverview() {
@@ -123,6 +167,27 @@ async function loadOverview() {
 }
 
 $("#overview-refresh").addEventListener("click", loadOverview);
+
+async function forceAction(path, desc) {
+  const msg = $("#overview-action-msg");
+  msg.className = "policy-msg";
+  msg.textContent = "";
+  const pass = await askPassword(desc);
+  if (pass === null) return;
+  try {
+    const d = await api(path, { method: "POST", body: JSON.stringify({ password: pass }) });
+    msg.textContent = d.message || "已完成";
+    loadOverview();
+  } catch (e) {
+    msg.className = "policy-msg err";
+    msg.textContent = e.message;
+  }
+}
+
+$("#force-relocate").addEventListener("click", () =>
+  forceAction("/admin/api/relocate", "立即更新位置会重建画面并清零当前进度，请输入管理员密码确认。"));
+$("#force-resize").addEventListener("click", () =>
+  forceAction("/admin/api/resize", "立即更新大小会重建画面并清零当前进度，请输入管理员密码确认。"));
 
 /* ---------- policy ---------- */
 
@@ -169,6 +234,9 @@ $("#policy-save").addEventListener("click", async () => {
     move_step: Number($("#p-move-step").value) || 0,
     move_margin: Number($("#p-move-margin").value) || 0,
   };
+  const pass = await askPassword("保存绘制策略会立即影响当前机器人，请输入管理员密码确认。");
+  if (pass === null) return;
+  body.password = pass;
   try {
     const d = await api("/admin/api/policy", { method: "POST", body: JSON.stringify(body) });
     msg.textContent = "已保存并生效";
@@ -206,9 +274,13 @@ async function loadTokens() {
   }
   body.querySelectorAll("button[data-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      if (!confirm("确定删除这个 token？")) return;
+      const pass = await askPassword("删除 token 会把它从绘制队列中移除，请输入管理员密码确认。");
+      if (pass === null) return;
       try {
-        await api("/admin/api/tokens/item?id=" + encodeURIComponent(btn.dataset.id), { method: "DELETE" });
+        await api("/admin/api/tokens/item?id=" + encodeURIComponent(btn.dataset.id), {
+          method: "DELETE",
+          body: JSON.stringify({ password: pass }),
+        });
         loadTokens();
         loadOverview();
       } catch (e) { alert(e.message); }
@@ -224,8 +296,10 @@ $("#token-add").addEventListener("click", async () => {
   if (tokens.length === 0) return;
   const ul = $("#token-results");
   ul.innerHTML = "";
+  const pass = await askPassword("批量添加 token 会立即加入绘制队列，请输入管理员密码确认。");
+  if (pass === null) return;
   try {
-    const d = await api("/admin/api/tokens", { method: "POST", body: JSON.stringify({ tokens }) });
+    const d = await api("/admin/api/tokens", { method: "POST", body: JSON.stringify({ tokens, password: pass }) });
     for (const res of d.results || []) {
       const li = document.createElement("li");
       const cls = res.ok ? (res.status === "queued" ? "ok" : "warn") : "err";
@@ -266,9 +340,13 @@ async function loadKeys() {
   }
   body.querySelectorAll("button[data-key]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      if (!confirm("确定删除这个 Access Key？")) return;
+      const pass = await askPassword("删除 Access Key 后将无法再凭它申请 token，请输入管理员密码确认。");
+      if (pass === null) return;
       try {
-        await api("/admin/api/keys?key=" + encodeURIComponent(btn.dataset.key), { method: "DELETE" });
+        await api("/admin/api/keys?key=" + encodeURIComponent(btn.dataset.key), {
+          method: "DELETE",
+          body: JSON.stringify({ password: pass }),
+        });
         loadKeys();
         loadOverview();
       } catch (e) { alert(e.message); }
@@ -280,9 +358,14 @@ $("#keys-refresh").addEventListener("click", loadKeys);
 
 $("#keys-reclaim").addEventListener("click", async () => {
   const btn = $("#keys-reclaim");
+  const pass = await askPassword("重新申请会为每个 Access Key 换取新 token，旧 token 可能失效，请输入管理员密码确认。");
+  if (pass === null) return;
   btn.disabled = true;
   try {
-    const d = await api("/admin/api/reclaim", { method: "POST" });
+    const d = await api("/admin/api/reclaim", {
+      method: "POST",
+      body: JSON.stringify({ password: pass }),
+    });
     const list = d.results || [];
     alert(list.length === 0 ? "所有 Access Key 都已换过 token" : `已处理 ${list.length} 个 Access Key`);
     loadKeys();
@@ -343,11 +426,12 @@ $("#test-claim-btn").addEventListener("click", async () => {
     msg.textContent = "请填写数量与起始 UID";
     return;
   }
-  if (!confirm(`将从 UID ${uid} 起连续申请 ${count} 个 token，确定继续？`)) return;
+  const pass = await askPassword(`将从 UID ${uid} 起连续申请 ${count} 个 token，请输入管理员密码确认。`);
+  if (pass === null) return;
   try {
     const d = await api("/admin/api/test-claim", {
       method: "POST",
-      body: JSON.stringify({ count, uid }),
+      body: JSON.stringify({ count, uid, password: pass }),
     });
     msg.textContent = `已开始，共 ${d.count} 个，后台申请中…`;
     loadTestClaim();
