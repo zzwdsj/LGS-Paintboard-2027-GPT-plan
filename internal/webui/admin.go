@@ -371,7 +371,11 @@ func (s *Server) handleAdminResize(w http.ResponseWriter, r *http.Request) {
 	}
 	resized := s.bot.ForceResize()
 	msg := "已按当前 token 数量重新调整大小"
-	if !resized {
+	switch {
+	case resized:
+	case s.bot.Policy().PxPerToken <= 0:
+		msg = "未启用按 token 数量自动调整大小"
+	default:
 		msg = "当前大小已与 token 数量匹配，未调整"
 	}
 	s.log.Printf("admin: force resize resized=%v", resized)

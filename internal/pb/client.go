@@ -1140,6 +1140,7 @@ func (b *Bot) ForceRelocate() bool {
 		CurrentX:     x0,
 		CurrentY:     y0,
 		AvoidCurrent: true,
+		PrefNear:     true,
 	}
 	b.board.DecayHeat()
 	area := b.tokenAreaLocked()
