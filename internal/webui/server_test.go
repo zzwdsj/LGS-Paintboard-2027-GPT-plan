@@ -568,10 +568,60 @@ func TestAdminAuthAndPolicy(t *testing.T) {
 	if len(keyList.Keys) != 1 || keyList.Keys[0].Key != "admin-visible-key" {
 		t.Fatalf("admin keys = %+v", keyList)
 	}
+	// Lookup resolves both directions of the key <-> token mapping.
+	claimed := tokenHex(0x5a)
+	store.Add(mustParse(t, claimed))
+	store.AddKey("lookup-key-abcdef", 77)
+	store.MarkKeyClaimed("lookup-key-abcdef", claimed)
+
+	var byKey credentialLookup
+	w = authed("GET", "/admin/api/lookup?q=lookup-key-abcdef", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("lookup by key = %d body=%s", w.Code, w.Body.String())
+	}
+	json.Unmarshal(w.Body.Bytes(), &byKey)
+	if !byKey.Found || byKey.Kind != "key" || byKey.Key == nil || byKey.Key.UID != 77 {
+		t.Fatalf("lookup by key = %+v", byKey)
+	}
+	if byKey.Token == nil || byKey.Token.Token != claimed {
+		t.Fatalf("lookup by key token = %+v", byKey.Token)
+	}
+
+	var byToken credentialLookup
+	w = authed("GET", "/admin/api/lookup?q="+claimed, "")
+	json.Unmarshal(w.Body.Bytes(), &byToken)
+	if !byToken.Found || byToken.Kind != "token" || byToken.Token == nil || byToken.Token.Token != claimed {
+		t.Fatalf("lookup by token = %+v", byToken)
+	}
+	if byToken.Key == nil || byToken.Key.Key != "lookup-key-abcdef" {
+		t.Fatalf("lookup token -> key = %+v", byToken.Key)
+	}
+
+	var missing credentialLookup
+	w = authed("GET", "/admin/api/lookup?q=nope", "")
+	json.Unmarshal(w.Body.Bytes(), &missing)
+	if missing.Found || missing.Kind != "unknown" {
+		t.Fatalf("lookup missing = %+v", missing)
+	}
+
+	// The log endpoint accepts an Access Key and reports the matched key.
+	w = do(t, h, "GET", "/api/log?token=lookup-key-abcdef", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("log by key = %d body=%s", w.Code, w.Body.String())
+	}
+	var keyLog struct {
+		Found bool   `json:"found"`
+		Key   string `json:"key"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &keyLog)
+	if !keyLog.Found || keyLog.Key != "look…cdef" {
+		t.Fatalf("log by key = %+v", keyLog)
+	}
+
 	if w := authed("DELETE", "/admin/api/keys?key=admin-visible-key", ""); w.Code != http.StatusOK {
 		t.Fatalf("delete key = %d", w.Code)
 	}
-	if store.KeyCount() != 0 {
+	if store.KeyCount() != 1 {
 		t.Fatalf("keys after delete = %d", store.KeyCount())
 	}
 

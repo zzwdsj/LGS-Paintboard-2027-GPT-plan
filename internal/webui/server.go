@@ -89,6 +89,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/policy", s.adminGuard(s.handleAdminPolicy))
 	mux.HandleFunc("POST /admin/api/reclaim", s.adminGuard(s.handleAdminReclaim))
 	mux.HandleFunc("GET /admin/api/logs", s.adminGuard(s.handleAdminLogs))
+	mux.HandleFunc("GET /admin/api/lookup", s.adminGuard(s.handleAdminLookup))
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
@@ -402,13 +403,29 @@ func (s *Server) ReclaimLoop(ctx context.Context, every time.Duration) {
 func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 	raw := strings.TrimSpace(r.URL.Query().Get("token"))
 	if raw == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请填写 token"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请填写 token 或 Access Key"})
 		return
 	}
 	secret, err := setup.ParseUUID(raw)
+	keyMasked := ""
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "token 格式不正确"})
-		return
+		// Not a token: treat the input as an Access Key and resolve the token it
+		// was exchanged for, so the log box auto-detects both credential types.
+		k, ok := s.store.FindKey(raw)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请输入有效的 token 或 Access Key"})
+			return
+		}
+		if k.Token == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"found": false, "message": "该 Access Key 尚未换取 token"})
+			return
+		}
+		keyMasked = setup.MaskToken(k.Key)
+		secret, err = setup.ParseUUID(k.Token)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "该 Access Key 的 token 记录无效"})
+			return
+		}
 	}
 	view, ok := s.store.Snapshot(tokenID(secret))
 	if !ok {
@@ -416,6 +433,9 @@ func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{"found": true, "token": view}
+	if keyMasked != "" {
+		resp["key"] = keyMasked
+	}
 	if st, has := s.store.Stats(); has {
 		bound, total := s.bot.Bound()
 		resp["stats"] = map[string]any{

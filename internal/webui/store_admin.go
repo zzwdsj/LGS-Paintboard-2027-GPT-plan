@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"paintboard/internal/pb"
 )
@@ -105,6 +106,39 @@ func (s *Store) KeyDetails() []KeyDetail {
 		out = append(out, KeyDetail{Key: k.Key, UID: k.UID, Added: k.Added, Token: k.Token, Claimed: k.Claimed})
 	}
 	return out
+}
+
+// FindKey returns the stored access key entry for key.
+func (s *Store) FindKey(key string) (AccessKey, bool) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return AccessKey{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, k := range s.keys {
+		if k.Key == key {
+			return k, true
+		}
+	}
+	return AccessKey{}, false
+}
+
+// KeyForToken returns the access key that produced token. The mapping is kept
+// alongside each stored key, so it survives restarts.
+func (s *Store) KeyForToken(token string) (AccessKey, bool) {
+	token = strings.ToLower(strings.TrimSpace(token))
+	if token == "" {
+		return AccessKey{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, k := range s.keys {
+		if strings.ToLower(k.Token) == token {
+			return k, true
+		}
+	}
+	return AccessKey{}, false
 }
 
 // SavePolicy persists the runtime policy to the data directory.

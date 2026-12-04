@@ -423,3 +423,88 @@ func (s *Server) handleAdminReclaim(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminLogs(w http.ResponseWriter, r *http.Request) {
 	s.handleLog(w, r)
 }
+
+// credentialLookup is the admin view of one token or Access Key together with
+// the stored key -> token mapping.
+type credentialLookup struct {
+	Found bool         `json:"found"`
+	Kind  string       `json:"kind"` // token, key, unknown
+	Token *lookupToken `json:"token,omitempty"`
+	Key   *lookupKey   `json:"key,omitempty"`
+}
+
+type lookupToken struct {
+	ID      string `json:"id"`
+	Masked  string `json:"masked"`
+	Token   string `json:"token"`
+	Status  string `json:"status"`
+	Added   int64  `json:"added"`
+	Entries int    `json:"entries"`
+}
+
+type lookupKey struct {
+	Key     string `json:"key"`
+	UID     uint32 `json:"uid"`
+	Added   int64  `json:"added"`
+	Claimed int64  `json:"claimed,omitempty"`
+	Token   string `json:"token,omitempty"`
+}
+
+// handleAdminLookup resolves a token or an Access Key. The input is classified
+// the same way as the public submit box: 32 hex digits are a token, anything
+// else is treated as an Access Key. The response carries both sides of the
+// mapping when they exist.
+func (s *Server) handleAdminLookup(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请输入 token 或 Access Key"})
+		return
+	}
+	if secret, err := setup.ParseUUID(q); err == nil {
+		token := hex.EncodeToString(secret[:])
+		resp := credentialLookup{Kind: "token", Token: s.lookupToken(token)}
+		if resp.Token != nil {
+			resp.Found = true
+		}
+		if k, ok := s.store.KeyForToken(token); ok {
+			resp.Found = true
+			resp.Key = keyLookup(k)
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	if k, ok := s.store.FindKey(q); ok {
+		resp := credentialLookup{Found: true, Kind: "key", Key: keyLookup(k)}
+		if k.Token != "" {
+			resp.Token = s.lookupToken(k.Token)
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, credentialLookup{Found: false, Kind: "unknown"})
+}
+
+func keyLookup(k AccessKey) *lookupKey {
+	return &lookupKey{Key: k.Key, UID: k.UID, Added: k.Added, Claimed: k.Claimed, Token: k.Token}
+}
+
+// lookupToken describes a submitted token, or nil when the token was never
+// stored. The full hexadecimal token is included for the admin view.
+func (s *Server) lookupToken(token string) *lookupToken {
+	secret, err := setup.ParseUUID(token)
+	if err != nil {
+		return nil
+	}
+	view, ok := s.store.Snapshot(tokenID(secret))
+	if !ok {
+		return nil
+	}
+	return &lookupToken{
+		ID:      view.ID,
+		Masked:  view.Masked,
+		Token:   hex.EncodeToString(secret[:]),
+		Status:  view.Status,
+		Added:   view.Added,
+		Entries: len(view.Entries),
+	}
+}

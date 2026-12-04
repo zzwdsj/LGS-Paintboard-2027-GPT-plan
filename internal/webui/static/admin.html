@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>管理后台 · 洛谷冬日画板GPT计划</title>
 <meta name="robots" content="noindex, nofollow">
-<link rel="stylesheet" href="/admin.css?v=1">
+<link rel="stylesheet" href="/admin.css?v=2">
 <link rel="icon" href="/target.png">
 </head>
 <body>
@@ -148,11 +148,24 @@
 
     <section class="section">
       <div class="section-head">
+        <h2>凭证查询</h2>
+        <span class="tools"><span class="hint" id="lookup-meta" style="margin:0"></span></span>
+      </div>
+      <p class="hint">输入 token 或 Access Key，自动识别类型，显示 Key 与 token 的对应关系、UID 和当前状态。</p>
+      <div class="log-search">
+        <input id="lookup-input" spellcheck="false" placeholder="粘贴 32 位十六进制 token 或 Access Key">
+        <button class="primary" id="lookup-btn">查询</button>
+      </div>
+      <div class="lookup-result hidden" id="lookup-result"></div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
         <h2>落笔日志</h2>
         <span class="tools"><span class="hint" id="log-meta" style="margin:0"></span></span>
       </div>
       <div class="log-search">
-        <input id="log-token" spellcheck="false" placeholder="粘贴 token 查询它最近的落笔记录">
+        <input id="log-token" spellcheck="false" placeholder="粘贴 token 或 Access Key 查询落笔记录">
         <button class="primary" id="log-btn">查询</button>
       </div>
       <div class="table-wrap">
@@ -163,7 +176,7 @@
           <tbody></tbody>
         </table>
       </div>
-      <p class="empty" id="log-empty">输入 token 查看记录。</p>
+      <p class="empty" id="log-empty">输入 token 或 Access Key 查看记录。</p>
     </section>
 
     <section class="section">
@@ -186,6 +199,6 @@
   </main>
 </div>
 
-<script src="/admin.js?v=1"></script>
+<script src="/admin.js?v=2"></script>
 </body>
 </html>

@@ -303,6 +303,24 @@ th:last-child, td:last-child { text-align: right; }
   border: 1px solid rgba(0, 0, 0, 0.15);
 }
 
+/* ---------- credential lookup ---------- */
+
+.lookup-result {
+  border: 1px solid var(--line);
+  padding: 14px 16px;
+  margin-top: 14px;
+}
+.lookup-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 24px;
+  margin: 0;
+}
+.lookup-grid dt { font-size: 12px; color: var(--faint); margin-bottom: 2px; }
+.lookup-grid dd { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.lookup-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.lookup-actions { margin-top: 12px; }
+
 /* ---------- password ---------- */
 
 .pwd-row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; max-width: 720px; }
@@ -317,4 +335,5 @@ th:last-child, td:last-child { text-align: right; }
   .overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .overview > div { border-right: 0; border-bottom: 1px solid var(--line); }
   .policy-grid { grid-template-columns: 1fr; }
+  .lookup-grid { grid-template-columns: 1fr; }
 }

@@ -289,6 +289,88 @@ $("#keys-reclaim").addEventListener("click", async () => {
   btn.disabled = false;
 });
 
+/* ---------- credential lookup ---------- */
+
+const LOOKUP_STATUS = {
+  bound: ["已绑定", "ok"],
+  invalid: ["无效", "err"],
+  queued: ["排队中", "warn"],
+};
+
+function lookupStatus(status) {
+  const s = LOOKUP_STATUS[status] || [status || "未知", "warn"];
+  return `<span class="pill ${s[1]}">${escapeHTML(s[0])}</span>`;
+}
+
+function lookupField(label, value) {
+  return `<div><dt>${label}</dt><dd>${value}</dd></div>`;
+}
+
+async function doLookup() {
+  const raw = $("#lookup-input").value.trim();
+  const box = $("#lookup-result");
+  const meta = $("#lookup-meta");
+  meta.textContent = "";
+  box.classList.remove("hidden");
+  if (!raw) {
+    box.innerHTML = '<p class="empty" style="margin:0">请输入 token 或 Access Key。</p>';
+    return;
+  }
+  let d;
+  try {
+    d = await api("/admin/api/lookup?q=" + encodeURIComponent(raw));
+  } catch (e) {
+    box.innerHTML = `<p class="empty" style="margin:0">${escapeHTML(e.message)}</p>`;
+    return;
+  }
+  if (!d.found) {
+    const msg = d.kind === "token"
+      ? "token 格式正确，但还没有提交过。"
+      : "没有找到匹配的 token 或 Access Key。";
+    box.innerHTML = `<p class="empty" style="margin:0">${msg}</p>`;
+    return;
+  }
+  const t = d.token;
+  const k = d.key;
+  let html = '<div class="lookup-head">' +
+    `<span class="pill ${d.kind === "key" ? "warn" : "ok"}">${d.kind === "key" ? "Access Key" : "Token"}</span>` +
+    '<span class="hint" style="margin:0">自动识别结果</span></div><dl class="lookup-grid">';
+  if (k) {
+    html += lookupField("Access Key", `<span class="mono">${escapeHTML(k.key)}</span>`);
+    html += lookupField("洛谷 UID", `<span class="mono">${k.uid || "—"}</span>`);
+    html += lookupField("Key 添加时间", `<span class="mono">${fmtTime(k.added)}</span>`);
+    html += lookupField("换取 token 时间", `<span class="mono">${fmtTime(k.claimed)}</span>`);
+  }
+  if (t) {
+    html += lookupField("Token", `<span class="mono">${escapeHTML(t.token || t.masked)}</span>`);
+    html += lookupField("状态", lookupStatus(t.status));
+    html += lookupField("Token 添加时间", `<span class="mono">${fmtTime(t.added)}</span>`);
+    html += lookupField("日志条数", `<span class="mono">${t.entries}</span>`);
+  } else if (k) {
+    html += lookupField("Token", k.token
+      ? `<span class="mono">${escapeHTML(k.token)}</span> <span class="pill err">未入库</span>`
+      : "尚未换取");
+  }
+  html += "</dl>";
+  if (t && t.token) {
+    html += '<div class="lookup-actions"><button class="link-btn" id="lookup-log">查看该 token 的落笔日志</button></div>';
+  }
+  box.innerHTML = html;
+  const logBtn = $("#lookup-log");
+  if (logBtn) {
+    logBtn.addEventListener("click", () => {
+      $("#log-token").value = t.token;
+      loadLog();
+      $("#log-token").scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
+}
+
+$("#lookup-btn").addEventListener("click", doLookup);
+$("#lookup-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); doLookup(); }
+});
+
 /* ---------- paint log ---------- */
 
 async function loadLog() {
@@ -299,7 +381,7 @@ async function loadLog() {
   $("#log-empty").classList.remove("hidden");
   $("#log-meta").textContent = "";
   if (!raw) {
-    $("#log-empty").textContent = "输入 token 查看记录。";
+    $("#log-empty").textContent = "输入 token 或 Access Key 查看记录。";
     return;
   }
   let d;
@@ -310,12 +392,12 @@ async function loadLog() {
     return;
   }
   if (!d.found) {
-    $("#log-empty").textContent = "没有这个 token 的记录。";
+    $("#log-empty").textContent = d.message || "没有这个 token 的记录。";
     return;
   }
   $("#log-empty").classList.add("hidden");
   $("#log-meta").textContent =
-    `${d.token.masked} · ${d.token.status} · ${d.token.entries.length} 条记录`;
+    `${d.key ? d.key + " · " : ""}${d.token.masked} · ${d.token.status} · ${d.token.entries.length} 条记录`;
   for (const e of d.token.entries) {
     const tr = document.createElement("tr");
     let coord = "—", colorCell = "—", detail = "", event = "绘制";
