@@ -62,8 +62,8 @@ type Rules struct {
 { "issuance": { "access_mode": "none" } }
 ```
 
-- `access_mode = "none"`：公测阶段，直接提交 32 位十六进制 paint token 即可。
-- `access_mode = "luogu"`：正式阶段，需要用 43 位 Access Key 换取 paint token：
+- `access_mode = "none"`：公测 / 测试阶段。服务器对裸 UID 也发放 token，因此本项目页面**只接受 Access Key**（填写 UID 后由服务器换取 token）；直接提交 paint token 会被 `/api/tokens` 拒绝（`403`，提示改用 Access Key）。
+- `access_mode = "luogu"`：正式阶段，页面同时接受 43 位 Access Key 与已签发的 paint token：
 
 ```http
 POST /api/paint-token
@@ -80,6 +80,7 @@ Content-Type: application/json
 2. 换取成功的 token 自动加入绘制队列。
 3. `ReclaimLoop` 每 2 分钟检查一次 `/api/meta`，一旦 `access_mode` 变为 `luogu`，自动为所有「已存密钥但无 token」的条目补换 token。
 4. `/api/log` 同时接受 token 和 Access Key，自动识别。
+5. 提交入口按阶段收口：测试阶段 `/api/tokens` 返回 `403` 并提示提交 Access Key，正式阶段恢复接受 paint token；阶段值缓存在内存中（1 分钟），并通过 `/api/stats` 的 `access_mode` 字段暴露给页面。
 
 ## 声呐（Sonar）
 

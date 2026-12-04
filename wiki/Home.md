@@ -26,7 +26,7 @@ go build -o paintboard-server ./cmd/server
 ./paintboard-server -target assets/logo-white.png
 ```
 
-打开 <http://localhost:8080>，在页面上提交 paint token 或 43 位 Access Key 即可开始绘制。
+打开 <http://localhost:8080>，提交凭据即可开始绘制：测试阶段仅接受 Access Key（需填写洛谷 UID），正式阶段也接受 paint token。
 
 ## 文档
 

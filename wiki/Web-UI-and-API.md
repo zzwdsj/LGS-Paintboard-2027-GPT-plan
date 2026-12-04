@@ -28,6 +28,8 @@
 
 状态：`queued` / `stored` / `duplicate` / `full` / `invalid`。`stored` 表示 Token 已保存但当前超出「参与绘制上限」，名额空出后会自动启用。限流 60 次/分钟/IP。
 
+**阶段限制**：当上游 `/api/meta` 的 `issuance.access_mode` 为 `"none"`（测试阶段）时，本接口返回 `403`，提示改用 Access Key；正式阶段（`"luogu"`）恢复接受 paint token。页面会根据 `/api/stats` 的 `access_mode` 自动切换文案，并在提交前拦截 token。
+
 ### `POST /api/claim`
 
 用洛谷 UID + Access Key 换取 paint token。`uid` 必填，`access_keys` 可批量。
@@ -73,7 +75,8 @@
   "img_w": 152, "img_h": 150,
   "board_w": 1000, "board_h": 600,
   "fg_done": 9831, "fg_total": 10532,
-  "layer": 1, "scale": 1
+  "layer": 1, "scale": 1,
+  "access_mode": "none"
 }
 ```
 
@@ -85,6 +88,7 @@
 | `fg_done` / `fg_total` | 前景（徽标）完成数 / 总数 |
 | `layer` | 0 = 前景阶段，1 = 背景阶段 |
 | `scale` | 当前缩放倍数 |
+| `access_mode` | 上游阶段：`none` = 测试（仅接受 Access Key），`luogu` = 正式（接受 paint token）；尚未读取成功时为空字符串 |
 | `pos_x` / `pos_y` | 目标左上角在画板上的位置 |
 
 ## 后台 API

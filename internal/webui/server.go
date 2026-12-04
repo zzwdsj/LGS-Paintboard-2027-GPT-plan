@@ -21,6 +21,9 @@ import (
 //go:embed static
 var staticFS embed.FS
 
+// accessModeTTL bounds how often the upstream issuance mode is re-read.
+const accessModeTTL = time.Minute
+
 // Server exposes the web UI and its JSON API.
 type Server struct {
 	store   *Store
@@ -31,6 +34,10 @@ type Server struct {
 	server  string
 	admin   *adminAuth
 	testJob *testClaimJob
+
+	modeMu   sync.Mutex
+	mode     string // upstream issuance.access_mode, cached for accessModeTTL
+	modeTime time.Time
 }
 
 // NewServer wires the UI to a running bot. server is the paintboard base URL
@@ -141,6 +148,14 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(raw) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请填写 token"})
+		return
+	}
+	// While the board is in its test phase (access_mode=none) the upstream issues
+	// paint tokens for a bare UID, so raw tokens are not accepted here: users must
+	// submit an Access Key, which the server exchanges for a token. Once the
+	// official phase starts (access_mode=luogu) pasted tokens are accepted again.
+	if s.accessMode() == "none" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "当前为测试阶段，只支持提交 Access Key；正式阶段开放 token 提交"})
 		return
 	}
 
@@ -363,9 +378,41 @@ func (s *Server) reclaimKeys() ([]reclaimResult, error) {
 	return out, nil
 }
 
+// accessMode reports the upstream issuance mode, caching it for a minute. An
+// empty string means the metadata could not be read; submissions then stay open
+// so a transient upstream failure does not lock users out completely.
+func (s *Server) accessMode() string {
+	s.modeMu.Lock()
+	mode, at := s.mode, s.modeTime
+	s.modeMu.Unlock()
+	if mode != "" && time.Since(at) < accessModeTTL {
+		return mode
+	}
+	meta, err := setup.FetchMeta(s.server)
+	if err != nil {
+		return mode
+	}
+	s.cacheAccessMode(meta.Issuance.AccessMode)
+	return meta.Issuance.AccessMode
+}
+
+func (s *Server) cacheAccessMode(mode string) {
+	s.modeMu.Lock()
+	s.mode, s.modeTime = mode, time.Now()
+	s.modeMu.Unlock()
+}
+
+// cachedAccessMode never touches the network; the stats endpoint uses it.
+func (s *Server) cachedAccessMode() string {
+	s.modeMu.Lock()
+	defer s.modeMu.Unlock()
+	return s.mode
+}
+
 // ReclaimLoop polls the server metadata and, once the official event starts
 // enforcing access keys, re-claims a token for every stored key that has none.
-// Until then it does nothing, so early submissions stay unverified.
+// Until then it does nothing, so early submissions stay unverified. The loop
+// also keeps the access mode used by the submission gate fresh from startup.
 func (s *Server) ReclaimLoop(ctx context.Context, every time.Duration) {
 	if every <= 0 {
 		every = 2 * time.Minute
@@ -373,41 +420,44 @@ func (s *Server) ReclaimLoop(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
+		meta, err := setup.FetchMeta(s.server)
+		if err == nil {
+			s.cacheAccessMode(meta.Issuance.AccessMode)
+			if meta.Issuance.AccessMode != "none" {
+				pending := false
+				for _, k := range s.store.Keys() {
+					if k.Token == "" {
+						pending = true
+						break
+					}
+				}
+				if pending {
+					s.reclaimPending(meta.Issuance.AccessMode)
+				}
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		meta, err := setup.FetchMeta(s.server)
-		if err != nil {
-			continue
+	}
+}
+
+// reclaimPending exchanges every stored key that has no token yet.
+func (s *Server) reclaimPending(mode string) {
+	res, err := s.reclaimKeys()
+	if err != nil {
+		return
+	}
+	ok := 0
+	for _, r := range res {
+		if r.OK {
+			ok++
 		}
-		if meta.Issuance.AccessMode == "none" {
-			continue // event not started yet; keep the stored keys only
-		}
-		pending := false
-		for _, k := range s.store.Keys() {
-			if k.Token == "" {
-				pending = true
-				break
-			}
-		}
-		if !pending {
-			continue
-		}
-		res, err := s.reclaimKeys()
-		if err != nil {
-			continue
-		}
-		ok := 0
-		for _, r := range res {
-			if r.OK {
-				ok++
-			}
-		}
-		if len(res) > 0 {
-			s.log.Printf("webui: reclaim mode=%s, %d/%d access keys issued a token", meta.Issuance.AccessMode, ok, len(res))
-		}
+	}
+	if len(res) > 0 {
+		s.log.Printf("webui: reclaim mode=%s, %d/%d access keys issued a token", mode, ok, len(res))
 	}
 }
 
@@ -489,6 +539,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"fg_total":      st.FgTotal,
 		"layer":         st.Layer,
 		"scale":         st.Scale,
+		"access_mode":   s.cachedAccessMode(),
 	})
 }
 

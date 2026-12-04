@@ -65,11 +65,13 @@ func TestBuildTargetScalesImage(t *testing.T) {
 }
 
 func TestBuildTargetBackgroundLayer(t *testing.T) {
-	tgt, err := BuildTarget(4, 4, "", "0,0,2,2", "#010203", "#0e90d2", 1, -1, -1, 0)
+	// The rectangle is 4x2, so the background is the 4x4 square around it: eight
+	// cells of background plus eight of figure, and nothing outside the square.
+	tgt, err := BuildTarget(8, 8, "", "0,0,4,2", "#010203", "#0e90d2", 1, -1, -1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tgt.Len() != 16 || tgt.PhaseEnd != 4 {
+	if tgt.Len() != 16 || tgt.PhaseEnd != 8 {
 		t.Fatalf("len=%d phaseEnd=%d", tgt.Len(), tgt.PhaseEnd)
 	}
 	bg, err := ParseColor("#0e90d2")
@@ -80,6 +82,40 @@ func TestBuildTargetBackgroundLayer(t *testing.T) {
 		if tgt.Colors[p] != bg {
 			t.Fatalf("background pixel %d has colour %x", p, tgt.Colors[p])
 		}
+		x, y := int(tgt.Idx[p])%8, int(tgt.Idx[p])/8
+		if x >= 4 || y >= 4 {
+			t.Fatalf("background pixel (%d,%d) is outside the square footprint", x, y)
+		}
+	}
+}
+
+func TestBuildTargetBackgroundIsSquare(t *testing.T) {
+	// A wide rectangle keeps its area but the background is square around it.
+	tgt, err := BuildTarget(20, 20, "", "2,6,10,4", "#010203", "#000000", 1, -1, -1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x0, y0, x1, y1 := 20, 20, 0, 0
+	for pos := 0; pos < tgt.Len(); pos++ {
+		x, y := int(tgt.Idx[pos])%20, int(tgt.Idx[pos])/20
+		if x < x0 {
+			x0 = x
+		}
+		if y < y0 {
+			y0 = y
+		}
+		if x >= x1 {
+			x1 = x + 1
+		}
+		if y >= y1 {
+			y1 = y + 1
+		}
+	}
+	if x1-x0 != y1-y0 || x1-x0 != 10 {
+		t.Fatalf("footprint = (%d,%d)-(%d,%d), want a 10x10 square", x0, y0, x1, y1)
+	}
+	if x0 != 2 || y0 != 3 {
+		t.Fatalf("square offset = (%d,%d), want the rectangle centred at (2,3)", x0, y0)
 	}
 }
 

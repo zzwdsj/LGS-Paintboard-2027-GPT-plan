@@ -355,64 +355,51 @@ func TestEngineHandsTokensToBackgroundDynamically(t *testing.T) {
 }
 
 // TestVisualScoreWeighsTilesNotPixels checks that losing a stroke-dense tile
-// costs more than losing the same number of pixels in a flat tile, and that a
-// tile counts as damaged only once enough of it is wrong.
+// costs more than losing a tile of the same size in a flat area.
 func TestVisualScoreWeighsTilesNotPixels(t *testing.T) {
-	const w, h = 16, 8
-	fgCol := RGBA(255, 255, 255)
-	// Left half: a checkerboard, every pixel is a colour boundary. Right half:
-	// one solid block whose inner 2x2 tile has no edges at all.
-	inFG := func(x, y int) bool { return x < 8 || (x >= 12 && x < 16) }
+	const w, h = 40, 24
+	// A checkerboard block (every pixel is a colour boundary) and a solid block
+	// whose interior tiles have no edges at all. Both are 16x16 and aligned to the
+	// scheduler's 4-cell tiles, so every tile holds exactly 16 pixels.
+	inFG := func(x, y int) bool {
+		return (x < 16 && y < 16) || (x >= 24 && x < 40 && y >= 4 && y < 20)
+	}
 	tgt := BuildLayeredTarget(w, h,
 		func(x, y int) (uint32, bool) {
 			if !inFG(x, y) {
 				return 0, false
 			}
-			if x < 8 {
-				return RGBA(uint8(10 + 20*(x+y)%2)), true
+			if x < 16 {
+				g := uint8(10 + 20*((x+y)%2))
+				return RGBA(g, g, g), true
 			}
-			return fgCol, true
+			return RGBA(255, 255, 255), true
 		},
 		func(x, y int) (uint32, bool) { return RGBA(0, 0, 0), !inFG(x, y) },
 	)
 	b := NewBoard(w, h)
 	toks := []*Token{{Slot: 0, Bound: true}}
 	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
-	paintAll := func() {
-		for pos := 0; pos < tgt.PhaseEnd; pos++ {
-			b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
-			e.attempted[pos] = true
-		}
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
+		e.attempted[pos] = true
 	}
-	paintAll()
 	if got := e.VisualScore(); got < 0.999 {
 		t.Fatalf("intact score = %.3f, want 1", got)
 	}
-	heavy, light := -1, -1
-	firstX := func(r int) int { return int(e.regPos[e.regStart[r]]) % w }
-	for r, n := range e.regN {
-		if n == 0 {
-			continue
-		}
-		x := firstX(r)
-		if x < 8 && e.regW[r] > n {
-			heavy = r
-		}
-		if x >= 12 && e.regW[r] == n && light < 0 {
-			light = r
-		}
-	}
+	heavy, light := tilesByShape(e, tgt, tgt.PhaseEnd)
 	if heavy < 0 || light < 0 {
 		t.Fatalf("tiles not found: heavy=%d light=%d", heavy, light)
 	}
 	if e.regW[heavy] <= e.regW[light] {
 		t.Fatalf("stroke tile weight %d is not above flat tile weight %d", e.regW[heavy], e.regW[light])
 	}
-	// Damage the flat tile completely: no silhouette is lost, so the score is
-	// reduced by the missing pixels plus the small weight of that tile.
-	damageTile := func(r int) {
+	if e.regN[heavy] != e.regN[light] {
+		t.Fatalf("tiles differ in size: %d vs %d", e.regN[heavy], e.regN[light])
+	}
+	damageTile := func(r int, tick uint64) {
 		for _, p := range e.regPos[e.regStart[r] : e.regStart[r]+e.regN[r]] {
-			b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 300)
+			b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), tick)
 		}
 	}
 	restoreTile := func(r int, tick uint64) {
@@ -420,31 +407,55 @@ func TestVisualScoreWeighsTilesNotPixels(t *testing.T) {
 			b.applyObs(tgt.Idx[p], tgt.Colors[p], tick)
 		}
 	}
-	damageTile(light)
+	damageTile(light, 300)
 	flat := e.VisualScore()
-	// Restore it and damage the stroke tile instead.
 	restoreTile(light, 400)
-	damageTile(heavy)
+	damageTile(heavy, 500)
 	stroke := e.VisualScore()
 	if stroke >= flat {
 		t.Fatalf("stroke damage scores %.3f, flat damage %.3f; stroke tiles must weigh more", stroke, flat)
 	}
 }
 
+// tilesByShape returns one tile made only of stroke pixels and one made only of
+// flat pixels, both with the same pixel count when the geometry allows it.
+func tilesByShape(e *Engine, tgt *Target, fgN int) (heavy, light int) {
+	heavy, light = -1, -1
+	for r, n := range e.regN {
+		if n == 0 {
+			continue
+		}
+		edges := 0
+		for _, p := range e.regPos[e.regStart[r] : e.regStart[r]+n] {
+			if e.isStrokeEdge(int(p), fgN) {
+				edges++
+			}
+		}
+		if edges == n && heavy < 0 {
+			heavy = r
+		}
+		if edges == 0 && light < 0 {
+			light = r
+		}
+	}
+	return
+}
+
 // TestRepairPrefersHeavierDamagedRegion checks that a clean token repairs the
 // heaviest overrun tile first, even when its brush sits next to a lighter one.
 func TestRepairPrefersHeavierDamagedRegion(t *testing.T) {
-	const w, h = 32, 16
-	// Left half is a dense checkerboard (many colour edges per tile), the right
-	// half is one flat block.
-	inFG := func(x, y int) bool { return x < 16 || (x >= 24 && x < 32 && y >= 4 && y < 12) }
+	const w, h = 40, 24
+	inFG := func(x, y int) bool {
+		return (x < 16 && y < 16) || (x >= 24 && x < 40 && y >= 4 && y < 20)
+	}
 	tgt := BuildLayeredTarget(w, h,
 		func(x, y int) (uint32, bool) {
 			if !inFG(x, y) {
 				return 0, false
 			}
 			if x < 16 {
-				return RGBA(uint8(10 + 20*(x+y)%2)), true
+				g := uint8(10 + 20*((x+y)%2))
+				return RGBA(g, g, g), true
 			}
 			return RGBA(255, 255, 255), true
 		},
@@ -457,30 +468,20 @@ func TestRepairPrefersHeavierDamagedRegion(t *testing.T) {
 		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
 		e.attempted[pos] = true
 	}
-	// Damage one stroke tile on the left and one flat tile on the right.
-	heavy, light := -1, -1
-	for r, n := range e.regN {
-		if n == 0 {
-			continue
-		}
-		x := int(e.regPos[e.regStart[r]]) % w
-		if x < 16 {
-			heavy = r
-		} else if light < 0 {
-			light = r
-		}
-	}
+	heavy, light := tilesByShape(e, tgt, tgt.PhaseEnd)
 	if heavy < 0 || light < 0 {
 		t.Fatalf("tiles not found: heavy=%d light=%d", heavy, light)
 	}
-	stamp := func(r int) (near uint32) {
+	if e.regW[heavy] <= e.regW[light] {
+		t.Fatalf("stroke tile weight %d is not above flat tile weight %d", e.regW[heavy], e.regW[light])
+	}
+	stamp := func(r int) {
 		for _, p := range e.regPos[e.regStart[r] : e.regStart[r]+e.regN[r]] {
 			b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 300)
 		}
-		return tgt.Idx[e.regPos[e.regStart[r]][:1][0]]
 	}
-	_ = stamp(light)
-	_ = stamp(heavy)
+	stamp(light)
+	stamp(heavy)
 	e.refreshQuota()
 	if !e.damaged[heavy] || !e.damaged[light] {
 		t.Fatalf("damaged flags heavy=%v light=%v", e.damaged[heavy], e.damaged[light])
@@ -490,7 +491,7 @@ func TestRepairPrefersHeavierDamagedRegion(t *testing.T) {
 	tok.ChunkStart, tok.ChunkEnd = 0, 0
 	tok.LayerStart, tok.LayerEnd = 0, tgt.Len()
 	tok.HasBrush = true
-	tok.BrushIdx = tgt.Idx[e.regPos[e.regStart[light]][:1][0]]
+	tok.BrushIdx = tgt.Idx[e.regPos[e.regStart[light]]]
 	pos, ok := e.choose(tok, 5000)
 	if !ok {
 		t.Fatal("choose returned no pixel")

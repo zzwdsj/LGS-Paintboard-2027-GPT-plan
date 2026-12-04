@@ -42,11 +42,42 @@ document.querySelectorAll(".tab").forEach((btn) => {
 
 /* ---------- global stats ---------- */
 
+let accessMode = "";
+
+/* The submission form follows the upstream issuance mode: the test phase only
+   accepts Access Keys, the official phase accepts pasted paint tokens too. */
+function applyAccessMode(mode) {
+  mode = mode || "";
+  if (mode === accessMode) return;
+  accessMode = mode;
+  const test = mode === "none";
+  const setHTML = (sel, html) => {
+    const el = $(sel);
+    if (el) el.innerHTML = html;
+  };
+  setHTML("#credential-badge", test ? "测试阶段 · 仅 Access Key" : "自动识别");
+  setHTML("#credential-label", test ? "Access Key" : "Token / Access Key");
+  setHTML("#submit-hint", test
+    ? "当前为测试阶段，只支持提交 Access Key：填写洛谷 UID，由服务器换取 paint token 后加入绘制队列。正式阶段开始后可提交 paint token。"
+    : "直接粘贴 paint token 或 Access Key，页面会自动识别类型。token 立即入队；Access Key 会先向服务器申请 token，再加入绘制队列。");
+  setHTML("#credential-hint", test
+    ? "测试阶段仅接受 Access Key（paint token 会被拒绝）。Access Key 会单独保存，正式开始时可用它重新申请 token。"
+    : '粘贴 paint token（32 位十六进制）或 <a href="https://pbk.ikale.io" target="_blank" rel="noreferrer">Access Key</a>，多个用逗号或换行分隔。Access Key 会单独保存，正式开始时可用它重新申请 token。');
+  setHTML("#submit-note", test
+    ? "测试阶段：Access Key 由服务器申请 token 后入队"
+    : "token 直接入队；Access Key 由服务器申请 token 后入队");
+  const input = $("#credential-input");
+  if (input) {
+    input.placeholder = test ? "测试阶段：粘贴 Access Key…" : "粘贴 paint token 或 Access Key…";
+  }
+}
+
 async function loadStats() {
   try {
     const r = await fetch("/api/stats", { cache: "no-store" });
     if (!r.ok) return;
     const s = await r.json();
+    applyAccessMode(s.access_mode);
     $("#stat-bound").textContent = `${s.bound}/${s.tokens}`;
     $("#stat-keys").textContent = (s.access_keys || 0).toLocaleString("zh-CN");
     $("#stat-ok").textContent = s.paints_ok.toLocaleString("zh-CN");
@@ -118,6 +149,14 @@ async function submitCredentials() {
   const tokens = items.filter(isToken);
   const keys = items.filter((s) => !isToken(s));
   const uid = $("#uid-input").value.trim();
+  if (accessMode === "none" && tokens.length > 0) {
+    showResults(items.map(() => ({
+      masked: "—",
+      ok: false,
+      message: "当前为测试阶段，只支持提交 Access Key",
+    })));
+    return;
+  }
   if (keys.length > 0 && !/^\d+$/.test(uid)) {
     showResults([{ masked: "", ok: false, message: "提交 Access Key 需要填写洛谷 UID" }]);
     return;

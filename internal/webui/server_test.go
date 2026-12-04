@@ -26,6 +26,9 @@ func testServer(t *testing.T) (*Server, *Store, *pb.Bot) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The generic tests have no upstream metadata; pretend the official phase is
+	// running so pasted tokens stay accepted.
+	srv.cacheAccessMode("luogu")
 	return srv, store, bot
 }
 
@@ -337,6 +340,84 @@ func TestClaimWithAccessKey(t *testing.T) {
 	}
 	if store2.KeyCount() != 2 {
 		t.Fatalf("batch stored keys = %d, want 2", store2.KeyCount())
+	}
+}
+
+// TestSubmitGatedByAccessMode checks the phase rule: the test phase only takes
+// Access Keys, the official phase accepts pasted paint tokens again.
+func TestSubmitGatedByAccessMode(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	spoken := tokenHex(0x6d)
+	upstream := func(mode string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/meta":
+				io.WriteString(w, `{"protocol":1,"board":{"width":8,"height":6},"issuance":{"access_mode":"`+mode+`"}}`)
+			case "/api/paint-token":
+				io.WriteString(w, `{"paint_token":"`+spoken+`"}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+	newServer := func(base string) (*Server, *Store, *pb.Bot) {
+		t.Helper()
+		store, err := NewStore(t.TempDir(), 8, 6, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tgt := pb.BuildTarget(8, 6, func(x, y int) (uint32, bool) { return pb.RGBA(0, 0, 0), true })
+		bot := pb.New(pb.Config{Server: base, Target: tgt, Logger: logger})
+		srv, err := NewServer(store, bot, logger, base, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv, store, bot
+	}
+
+	// Test phase: raw tokens are rejected, Access Keys still work.
+	testUp := upstream("none")
+	defer testUp.Close()
+	srv, _, bot := newServer(testUp.URL)
+	h := srv.Handler()
+	w := do(t, h, "POST", "/api/tokens", `{"tokens":["`+tokenHex(0x11)+`"]}`)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("test phase token submit = %d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Access Key") {
+		t.Fatalf("test phase error should point at Access Keys: %s", w.Body.String())
+	}
+	var stats struct {
+		AccessMode string `json:"access_mode"`
+	}
+	w = do(t, h, "GET", "/api/stats", "")
+	json.Unmarshal(w.Body.Bytes(), &stats)
+	if stats.AccessMode != "none" {
+		t.Fatalf("stats access_mode = %q, want none", stats.AccessMode)
+	}
+	w = do(t, h, "POST", "/api/claim", `{"uid":321,"access_key":"test-key"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("claim in test phase = %d body=%s", w.Code, w.Body.String())
+	}
+	if _, total := bot.Bound(); total != 1 {
+		t.Fatalf("claimed tokens = %d, want 1", total)
+	}
+
+	// Official phase: pasted tokens are accepted again.
+	officialUp := upstream("luogu")
+	defer officialUp.Close()
+	srv, store, bot := newServer(officialUp.URL)
+	h = srv.Handler()
+	secret := tokenHex(0x22)
+	w = do(t, h, "POST", "/api/tokens", `{"tokens":["`+secret+`"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("official phase token submit = %d body=%s", w.Code, w.Body.String())
+	}
+	if !store.Exists(mustParse(t, secret)) {
+		t.Fatal("token should be stored in the official phase")
+	}
+	if _, total := bot.Bound(); total != 1 {
+		t.Fatalf("tokens = %d, want 1", total)
 	}
 }
 

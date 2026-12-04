@@ -9,7 +9,9 @@
 | 层 | 内容 | 为什么 |
 | --- | --- | --- |
 | 前景 | 白色笔画 + 周围一圈描边（halo） | 白笔画在白画布上本来就「看不见」，黑色描边才是让徽标显形的关键 |
-| 背景 | 整块画板涂黑，直到徽标外围 | 最终效果是黑底白徽标 |
+| 背景 | 徽标外接**正方形**内的其余像素 | 最终效果是方形黑底白徽标 |
+
+背景不再是整块画板涂黑，而是把前景像素的外接矩形扩成正方形（`squareBox`，限制在画板内并居中），只覆盖该正方形内、不属于前景的像素。
 
 顺序很重要：先画前景，徽标轮廓立刻出现；再铺背景，把多余的白色吞掉。如果反过来，先把整块涂黑，徽标就完全看不见了。
 
@@ -30,24 +32,49 @@
 - 段内像素紧邻，Token 移动代价低。
 - 已正确的像素直接跳过：白画布上的白色笔画天然「已完成」，不浪费笔数。
 
-## 4. 背景：围绕徽标的距离环
+## 4. 区域加权：优先保证「看起来像徽标」
 
-这是最关键的形状优化。
+只数像素无法回答「画面现在有多像 GPT 图标」：平坦区里缺 100 个点几乎看不出来，轮廓断掉 5 个点整幅图就散了。因此调度在前景上再做一层**区域**判定。
 
-**旧做法**：背景按整块画板的 Hilbert 序从一角开始扫。徽标会在白色荒原里孤零零待很久，四周迟迟不黑。
+`buildRegions` 把前景外接框切成瓦片：
 
-**新做法**（`orderBackgroundByDistance`）：
+- `tile = max(4, ceil(span / 10))`，即每个轴最多 10 块；极小的图标也会得到至少 4×4 的瓦片。
+- 每个区域记录像素数 `n` 与视觉权重 `w = n + 2 × 边缘像素数`。边缘像素指轮廓像素或与邻近前景颜色不同的像素（`isStrokeEdge`）。
+- 这是**按区域加权**，不是逐像素加权：同尺寸的笔画密集瓦片比平坦瓦片权重高，整块瓦片一起参与评分。
 
-1. 以前景所有像素为种子，做 8 邻域 BFS，得到每格到徽标的**切比雪夫距离**（即「第几环」）。
-2. 背景按距离从小到大排序；同一环内仍按 Hilbert 序，保持局部性。
-3. 效果：
-   - 镂空的「负空间」只有 1~2 格远，最先被涂黑；
-   - 描边向外生长，轮廓逐渐加粗；
-   - 六个旋转对称的叶片同步推进，而不是先画完一片再画下一片。
+一个区域被判为「受损」（damaged）需要同时满足：
 
-对真实徽标（前景 10532、背景约 589468 格）验证：前 10000 个背景像素都在徽标 7 格以内，前 20000 个在 20 格以内。
+- 错误像素数 ≥ `regionBadMin`（3）；
+- 错误像素占比 ≥ `regionBadPct`（20%）。
 
-## 5. 背景分块轮转
+因此平坦区里零星一两个被覆盖的点不会触发抢修；只有成片丢失才会被当作视觉损伤。
+
+**damage 只统计「我们画过、现在又错了」的像素**（`attempted[pos]` 且 `needsPixel`）。从没画过的像素只算不完整度，不算损伤——否则开局阶段所有 Token 都会认定同一块「缺失」区域，破坏 Hilbert 分片的紧凑推进。
+
+视觉分数（`VisualScore`）：
+
+```
+score = 已完成像素比例 − 受损区域权重 / 总权重
+```
+
+夹在 `[0, 1]`；没有前景区域时返回 1。这个分数既反映覆盖率，也反映「关键结构被侵占」的程度。
+
+修复顺序（`repairDamaged`）：Token 先做完自己的分片；分片干净后，按区域权重从高到低遍历受损区域，在区内挑选代价最小的错误像素（基础冷却 + 移动距离）。因此轮廓和笔画先于大片平坦区恢复。
+
+## 5. 背景：方形黑底，由外向内、口袋优先
+
+`orderBackgroundByDistance` 决定背景的绘制顺序：
+
+1. 从背景外接框的 4 邻域向内 flood fill，找出**没有被外部触达**的背景像素——也就是被花纹包围的内部空白（「口袋」）。这些像素 rank = -1，排在最前。
+2. 其余背景按到前景的切比雪夫距离（即「第几环」）从小到大排序；同一环内仍按 Hilbert 序，保持局部性。
+
+效果：
+
+- **花纹中间的背景最先被填黑**，负空间立刻收口；
+- 黑底从徽标向外逐环扩张，轮廓逐渐加粗；
+- 方形边界最后补齐，六个旋转对称的叶片同步推进。
+
+## 6. 背景分块轮转
 
 若背景直接按「环序连续切片」分给 Token，图标周围那一圈会整段归某一个 Token，轮廓只能以单个 Token 的速度生长。
 
@@ -60,27 +87,27 @@
 
 背景很小时块会按比例缩小（`bgBlock = (bgN+bc-1)/bc`），保证每个 Token 都有活干。
 
-## 6. 前景与背景的动态交接
+## 7. 前景与背景的动态交接
 
-`desiredFGTokens` 按前景完成度决定 Token 归属：
+`desiredFGTokens` 用**视觉分数**（`VisualScore`，见第 4 节）而不是单纯的完成像素来决定 Token 归属：
 
-- 前景完成度 ≤ 75%：全部 Token 画前景；
-- 之后线性交接给背景；
-- 始终留 10% Token 在前景做修补。
+- 视觉分数 ≤ 0.9：全部 Token 画前景；
+- 0.9 → 1.0：线性交接给背景（`frac = (score − 0.9) / 0.1`）；
+- 始终保留约 10%（至少 1 个）Token 在前景做修补。
 
-由于判定用的是「我们真正画过的像素」（`attempted`），白画布上的天然白色不会被误算成进度，交接不会被提前触发。
+因为判定只认「我们真正画过的像素」（`attempted`），白画布上的天然白色不会被误算成进度，交接不会被提前触发。又因为交接由视觉分数驱动，徽标被覆盖时分数下降，Token 会自动回到前景抢修。
 
-## 7. 像素拍卖（自愈）
+## 8. 像素拍卖（自愈）
 
 Token 完成自己分片后，会在**所属层**内拍卖：
 
-- 扫描已知错误（`belief != 目标色`）的像素；
-- 代价 = 基础冷却 + 移动距离 × 每格耗时；
-- 选代价最小的一个重画。
+- 前景：优先处理受损区域（见第 4 节）；其余已知错误（`belief != 目标色`）按代价挑选。
+- 背景：在背景层内按同样规则修补。
+- 代价 = 基础冷却 + 移动距离 × 每格耗时。
 
 这样被他人覆盖的像素会自动被最近的 Token 修复。
 
-## 8. 位置与缩放自适应
+## 9. 位置与缩放自适应
 
 - `BestPlacement` 用热力图打分：公共流频繁变化 + 声呐频繁覆盖的地方分数高，尽量避开。
 - 前景完成度 ≥ 60% 时不搬迁，避免丢掉已有的可见成果。
@@ -93,7 +120,7 @@ Token 完成自己分片后，会在**所属层**内拍卖：
   - 前景完成度 ≥ 60% 时无论放大还是缩小都不再重建，接近完成时重建得不偿失；
   - 启动后的第一次检查发生在开始绘制之前，可直接按已有 Token 数定型，避免把时间浪费在明显过大或过小的目标上；之后才启用稳定期限制。
 
-## 9. 参与绘制的 Token 选择
+## 10. 参与绘制的 Token 选择
 
 已保存的 Token 与「实际参与绘制」的 Token 是两回事：
 
@@ -106,8 +133,8 @@ Token 完成自己分片后，会在**所属层**内拍卖：
 
 ## 相关代码
 
-- 分层目标与背景环序：[board.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/board.go)
-- 分片、交接、拍卖：[sched.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/sched.go)
+- 分层目标、方形背景与背景环序：[board.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/board.go)
+- 区域加权、分片、交接、拍卖：[sched.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/sched.go)
 - Token 池与 Key 优先：[client.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/client.go)、[policy.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/policy.go)
-- 读图与描边：[setup.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/setup/setup.go)
+- 读图、描边与方形黑底：[setup.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/setup/setup.go)
 - 尺寸与位置：[sizing.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/sizing.go)、[place.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/place.go)

@@ -4,7 +4,7 @@
 
 - Go 1.25+
 - 能访问画板服务器的网络
-- 至少一个 paint token（32 位十六进制 UUID），或官方正式阶段的 43 位 Access Key
+- 测试阶段：洛谷 UID + 43 位 Access Key；正式阶段：paint token（32 位十六进制 UUID）或 Access Key
 
 ## 构建
 
@@ -25,7 +25,9 @@ go build -o paintboard-bot    ./cmd/bot
 启动后：
 
 1. 打开 <http://localhost:8080>
-2. 在输入框粘贴 paint token 或 Access Key，提交
+2. 在输入框粘贴凭据并提交：
+   - 测试阶段（`access_mode = "none"`）：只接受 Access Key，需同时填写洛谷 UID，由服务器换取 token；
+   - 正式阶段（`access_mode = "luogu"`）：接受 paint token 或 Access Key。
 3. 页面会显示绑定状态、前景进度、当前层（前景/背景）与画板位置
 
 Token 会被持久化到 `data/` 目录，重启后自动恢复，不需要重复提交。
@@ -74,4 +76,5 @@ curl -s https://你的站点/api/stats
 - `bound` / `tokens`：当前参与绘制的 / 全部已提交的 Token 数
 - `fg_done` / `fg_total`：前景（徽标）进度
 - `layer`：0 = 画前景，1 = 画背景
+- `access_mode`：`none` = 测试阶段（页面只收 Access Key），`luogu` = 正式阶段（接受 paint token）
 - `paints_ok` / `paints_reject`：成功 / 被拒的笔数
