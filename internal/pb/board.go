@@ -440,15 +440,72 @@ func BuildLayeredTarget(w, h int, fg, bg func(x, y int) (uint32, bool)) *Target 
 // that: the holes enclosed by the strokes are one cell away and get darkened
 // first, the black halo grows outward from the silhouette, and all symmetric
 // lobes advance together instead of one at a time.
+//
+// The holes trapped inside the strokes get an extra boost: they cannot be
+// reached from the background's outer border without crossing the pattern, so
+// they are painted before the surrounding ring. That turns loose strokes into
+// part of a solid mark early instead of leaving white gaps inside it.
 func orderBackgroundByDistance(items, fg []targetEntry, w, h int) {
 	if len(items) == 0 || len(fg) == 0 {
 		return
 	}
+	isBG := make([]bool, w*h)
+	for _, e := range items {
+		isBG[e.idx] = true
+	}
+	// Flood the background from its own outer border. Anything the flood cannot
+	// reach is a pocket enclosed by the pattern.
+	reached := make([]bool, w*h)
+	queue := make([]int32, 0, len(items))
+	x0, y0, x1, y1 := w, h, -1, -1
+	for _, e := range items {
+		x, y := int(e.idx)%w, int(e.idx)/w
+		if x < x0 {
+			x0 = x
+		}
+		if y < y0 {
+			y0 = y
+		}
+		if x > x1 {
+			x1 = x
+		}
+		if y > y1 {
+			y1 = y
+		}
+	}
+	seed := func(idx int32) {
+		if !isBG[idx] || reached[idx] {
+			return
+		}
+		reached[idx] = true
+		queue = append(queue, idx)
+	}
+	for x := x0; x <= x1; x++ {
+		seed(int32(y0*w + x))
+		seed(int32(y1*w + x))
+	}
+	for y := y0; y <= y1; y++ {
+		seed(int32(y*w + x0))
+		seed(int32(y*w + x1))
+	}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		x, y := int(cur)%w, int(cur)/w
+		for _, d := range [4][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
+			nx, ny := x+d[0], y+d[1]
+			if nx < 0 || ny < 0 || nx >= w || ny >= h {
+				continue
+			}
+			seed(int32(ny*w + nx))
+		}
+	}
+	pocket := func(idx uint32) bool { return !reached[idx] }
+
 	dist := make([]int32, w*h)
 	for i := range dist {
 		dist[i] = -1
 	}
-	queue := make([]int32, 0, len(fg)*4)
+	queue = queue[:0]
 	for _, e := range fg {
 		if dist[e.idx] < 0 {
 			dist[e.idx] = 0
@@ -482,10 +539,16 @@ func orderBackgroundByDistance(items, fg []targetEntry, w, h int) {
 			}
 		}
 	}
+	rank := func(e targetEntry) int32 {
+		if pocket(e.idx) {
+			return -1
+		}
+		return dist[e.idx]
+	}
 	sort.Slice(items, func(i, j int) bool {
-		di, dj := dist[items[i].idx], dist[items[j].idx]
-		if di != dj {
-			return di < dj
+		ri, rj := rank(items[i]), rank(items[j])
+		if ri != rj {
+			return ri < rj
 		}
 		return items[i].d < items[j].d
 	})

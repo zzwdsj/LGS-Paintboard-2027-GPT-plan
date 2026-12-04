@@ -170,12 +170,13 @@ func ResolveTokens(server, uidsRaw, tokensRaw string, meta *Meta) ([][16]byte, [
 }
 
 // BuildTarget builds the target picture either from a solid rectangle or an
-// image file scaled by an arbitrary factor (below 1 shrinks it). bgRaw optionally paints the rest of
-// the board as a background layer after the main target is complete. halo is
-// the width in cells of a ring painted around near-white parts of the pattern:
-// those pixels would otherwise merge with the white canvas. The ring uses the
-// background colour when one is set (so it blends away once the background is
-// painted) and falls back to black.
+// image file scaled by an arbitrary factor (below 1 shrinks it). bgRaw optionally
+// paints a black square behind the figure once the main target is complete:
+// the background fills the target's footprint widened to a square, so the result
+// reads as a square badge instead of a loose copy of the figure's aspect ratio.
+// The rest of the canvas is left alone. halo is the width in cells of a ring
+// painted around near-white parts of the pattern: those pixels would otherwise
+// merge with the white canvas.
 func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64, xOff, yOff, halo int) (*pb.Target, error) {
 	var bgCol uint32
 	hasBG := false
@@ -188,11 +189,18 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64,
 		}
 		bgCol, hasBG = col, true
 	}
-	withBackground := func(fg func(x, y int) (uint32, bool)) *pb.Target {
+	withBackground := func(x0, y0, x1, y1 int, fg func(x, y int) (uint32, bool)) *pb.Target {
 		if !hasBG {
 			return pb.BuildTarget(w, h, fg)
 		}
+		x0, y0, x1, y1 = squareBox(x0, y0, x1, y1, w, h)
+		if x1 <= x0 || y1 <= y0 {
+			return pb.BuildTarget(w, h, fg)
+		}
 		bg := func(x, y int) (uint32, bool) {
+			if x < x0 || x >= x1 || y < y0 || y >= y1 {
+				return 0, false
+			}
 			if _, ok := fg(x, y); ok {
 				return 0, false
 			}
@@ -209,7 +217,7 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64,
 		if err != nil {
 			return nil, err
 		}
-		t := withBackground(func(px, py int) (uint32, bool) {
+		t := withBackground(x, y, x+rw, y+rh, func(px, py int) (uint32, bool) {
 			if px >= x && px < x+rw && py >= y && py < y+rh {
 				return col, true
 			}
@@ -290,13 +298,73 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64,
 		haloCol = bgCol
 	}
 	addHalo(grid, mask, w, h, halo, haloCol)
-	t := withBackground(func(px, py int) (uint32, bool) {
+	x0, y0, x1, y1 := w, h, 0, 0
+	for py := 0; py < h; py++ {
+		for px := 0; px < w; px++ {
+			if !mask[py*w+px] {
+				continue
+			}
+			if px < x0 {
+				x0 = px
+			}
+			if py < y0 {
+				y0 = py
+			}
+			if px >= x1 {
+				x1 = px + 1
+			}
+			if py >= y1 {
+				y1 = py + 1
+			}
+		}
+	}
+	t := withBackground(x0, y0, x1, y1, func(px, py int) (uint32, bool) {
 		i := py*w + px
 		return grid[i], mask[i]
 	})
 	t.SrcW, t.SrcH, t.OffX, t.OffY = b.Dx(), b.Dy(), xOff, yOff
 	t.BasePx = countOpaque(img, b)
 	return t, nil
+}
+
+// squareBox widens a box to a square while staying inside the board, centred on
+// the original box. A square footprint keeps the badge look when the picture is
+// wider than tall (or the reverse) and the background is a square.
+func squareBox(x0, y0, x1, y1, w, h int) (int, int, int, int) {
+	if x1 <= x0 || y1 <= y0 {
+		return x0, y0, x1, y1
+	}
+	bw, bh := x1-x0, y1-y0
+	side := maxInt(bw, bh)
+	if side > w {
+		side = w
+	}
+	if side > h {
+		side = h
+	}
+	cx, cy := (x0+x1)/2, (y0+y1)/2
+	nx0, ny0 := cx-side/2, cy-side/2
+	if nx0 < 0 {
+		nx0 = 0
+	}
+	if ny0 < 0 {
+		ny0 = 0
+	}
+	if nx0+side > w {
+		nx0 = w - side
+	}
+	if ny0+side > h {
+		ny0 = h - side
+	}
+	return nx0, ny0, nx0 + side, ny0 + side
+}
+
+// maxInt is a local integer maximum helper.
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // countOpaque returns how many source pixels are opaque. It is independent of

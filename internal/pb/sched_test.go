@@ -292,29 +292,42 @@ func TestEngineHandsTokensToBackgroundDynamically(t *testing.T) {
 		func(x, y int) (uint32, bool) { return bgCol, x >= 2 },
 	)
 	b := NewBoard(w, h)
-	// Start from a colour that matches neither layer, then paint 16 of the 20
-	// logo pixels: 80% done, just past the handoff. The background is still
-	// entirely wrong, so the handed-over token has real work to do.
+	// Start from a colour that matches neither layer, then paint every logo row
+	// but the bottom two: 80% of the pixels are there, yet a whole weighted tile
+	// is still missing, so the picture does not read as complete and the tokens
+	// keep working on the logo.
 	wrong := RGBA(9, 9, 9)
 	for i := uint32(0); i < w*h; i++ {
 		b.applyObs(i, wrong, 100)
 	}
-	for pos := 0; pos < tgt.PhaseEnd; pos++ {
-		if pos < 16 {
-			b.applyObs(tgt.Idx[pos], fgCol, 200)
+	paintRows := func(last int) {
+		for pos := 0; pos < tgt.PhaseEnd; pos++ {
+			if int(tgt.Idx[pos])/w < last {
+				b.applyObs(tgt.Idx[pos], fgCol, 200)
+			}
 		}
 	}
+	paintRows(8)
 	rules := &Rules{W: w, H: h, C0Us: 1000, KUs: 100}
 	var toks []*Token
 	for i := 0; i < 10; i++ {
 		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
 	}
 	e := NewEngine(tgt, b, toks, rules)
-	if got := e.Phase(); got != 1 {
-		t.Fatalf("phase = %d, want 1 once the logo is mostly done", got)
+	if got := e.Phase(); got != 0 {
+		t.Fatalf("phase = %d, want 0 while a tile is still blank", got)
 	}
-	if e.fgTokens != 9 {
-		t.Fatalf("fgTokens = %d, want 9 of 10", e.fgTokens)
+	if e.fgTokens != 10 {
+		t.Fatalf("fgTokens = %d, want all 10 while a tile is missing", e.fgTokens)
+	}
+	// Finish the last tile: the picture is complete, so tokens trickle over to
+	// the background.
+	paintRows(10)
+	if got := e.Phase(); got != 1 {
+		t.Fatalf("phase = %d, want 1 once every tile is complete", got)
+	}
+	if e.fgTokens != 1 {
+		t.Fatalf("fgTokens = %d, want 1 of 10", e.fgTokens)
 	}
 	fgCover, bgCover := 0, 0
 	for _, tk := range toks {
@@ -337,6 +350,153 @@ func TestEngineHandsTokensToBackgroundDynamically(t *testing.T) {
 		}
 	}
 	if !gotBG {
-		t.Fatal("no background paint while only four logo repairs remain")
+		t.Fatal("no background paint once the logo is complete")
+	}
+}
+
+// TestVisualScoreWeighsTilesNotPixels checks that losing a stroke-dense tile
+// costs more than losing the same number of pixels in a flat tile, and that a
+// tile counts as damaged only once enough of it is wrong.
+func TestVisualScoreWeighsTilesNotPixels(t *testing.T) {
+	const w, h = 16, 8
+	fgCol := RGBA(255, 255, 255)
+	// Left half: a checkerboard, every pixel is a colour boundary. Right half:
+	// one solid block whose inner 2x2 tile has no edges at all.
+	inFG := func(x, y int) bool { return x < 8 || (x >= 12 && x < 16) }
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) {
+			if !inFG(x, y) {
+				return 0, false
+			}
+			if x < 8 {
+				return RGBA(uint8(10 + 20*(x+y)%2)), true
+			}
+			return fgCol, true
+		},
+		func(x, y int) (uint32, bool) { return RGBA(0, 0, 0), !inFG(x, y) },
+	)
+	b := NewBoard(w, h)
+	toks := []*Token{{Slot: 0, Bound: true}}
+	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	paintAll := func() {
+		for pos := 0; pos < tgt.PhaseEnd; pos++ {
+			b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
+			e.attempted[pos] = true
+		}
+	}
+	paintAll()
+	if got := e.VisualScore(); got < 0.999 {
+		t.Fatalf("intact score = %.3f, want 1", got)
+	}
+	heavy, light := -1, -1
+	firstX := func(r int) int { return int(e.regPos[e.regStart[r]]) % w }
+	for r, n := range e.regN {
+		if n == 0 {
+			continue
+		}
+		x := firstX(r)
+		if x < 8 && e.regW[r] > n {
+			heavy = r
+		}
+		if x >= 12 && e.regW[r] == n && light < 0 {
+			light = r
+		}
+	}
+	if heavy < 0 || light < 0 {
+		t.Fatalf("tiles not found: heavy=%d light=%d", heavy, light)
+	}
+	if e.regW[heavy] <= e.regW[light] {
+		t.Fatalf("stroke tile weight %d is not above flat tile weight %d", e.regW[heavy], e.regW[light])
+	}
+	// Damage the flat tile completely: no silhouette is lost, so the score is
+	// reduced by the missing pixels plus the small weight of that tile.
+	damageTile := func(r int) {
+		for _, p := range e.regPos[e.regStart[r] : e.regStart[r]+e.regN[r]] {
+			b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 300)
+		}
+	}
+	restoreTile := func(r int, tick uint64) {
+		for _, p := range e.regPos[e.regStart[r] : e.regStart[r]+e.regN[r]] {
+			b.applyObs(tgt.Idx[p], tgt.Colors[p], tick)
+		}
+	}
+	damageTile(light)
+	flat := e.VisualScore()
+	// Restore it and damage the stroke tile instead.
+	restoreTile(light, 400)
+	damageTile(heavy)
+	stroke := e.VisualScore()
+	if stroke >= flat {
+		t.Fatalf("stroke damage scores %.3f, flat damage %.3f; stroke tiles must weigh more", stroke, flat)
+	}
+}
+
+// TestRepairPrefersHeavierDamagedRegion checks that a clean token repairs the
+// heaviest overrun tile first, even when its brush sits next to a lighter one.
+func TestRepairPrefersHeavierDamagedRegion(t *testing.T) {
+	const w, h = 32, 16
+	// Left half is a dense checkerboard (many colour edges per tile), the right
+	// half is one flat block.
+	inFG := func(x, y int) bool { return x < 16 || (x >= 24 && x < 32 && y >= 4 && y < 12) }
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) {
+			if !inFG(x, y) {
+				return 0, false
+			}
+			if x < 16 {
+				return RGBA(uint8(10 + 20*(x+y)%2)), true
+			}
+			return RGBA(255, 255, 255), true
+		},
+		func(x, y int) (uint32, bool) { return RGBA(0, 0, 0), !inFG(x, y) },
+	)
+	b := NewBoard(w, h)
+	tok := &Token{Slot: 0, Bound: true}
+	e := NewEngine(tgt, b, []*Token{tok}, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
+		e.attempted[pos] = true
+	}
+	// Damage one stroke tile on the left and one flat tile on the right.
+	heavy, light := -1, -1
+	for r, n := range e.regN {
+		if n == 0 {
+			continue
+		}
+		x := int(e.regPos[e.regStart[r]]) % w
+		if x < 16 {
+			heavy = r
+		} else if light < 0 {
+			light = r
+		}
+	}
+	if heavy < 0 || light < 0 {
+		t.Fatalf("tiles not found: heavy=%d light=%d", heavy, light)
+	}
+	stamp := func(r int) (near uint32) {
+		for _, p := range e.regPos[e.regStart[r] : e.regStart[r]+e.regN[r]] {
+			b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 300)
+		}
+		return tgt.Idx[e.regPos[e.regStart[r]][:1][0]]
+	}
+	_ = stamp(light)
+	_ = stamp(heavy)
+	e.refreshQuota()
+	if !e.damaged[heavy] || !e.damaged[light] {
+		t.Fatalf("damaged flags heavy=%v light=%v", e.damaged[heavy], e.damaged[light])
+	}
+	// Park the brush next to the light tile so distance cannot decide the pick,
+	// and leave the token without a chunk so only the repair path remains.
+	tok.ChunkStart, tok.ChunkEnd = 0, 0
+	tok.LayerStart, tok.LayerEnd = 0, tgt.Len()
+	tok.HasBrush = true
+	tok.BrushIdx = tgt.Idx[e.regPos[e.regStart[light]][:1][0]]
+	pos, ok := e.choose(tok, 5000)
+	if !ok {
+		t.Fatal("choose returned no pixel")
+	}
+	if got := int(e.posReg[pos]); got != heavy {
+		t.Fatalf("repaired tile %d (%d weight), want the heavier tile %d (%d weight)",
+			got, e.regW[got], heavy, e.regW[heavy])
 	}
 }

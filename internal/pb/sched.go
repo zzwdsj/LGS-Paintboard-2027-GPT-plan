@@ -124,7 +124,7 @@ type Engine struct {
 	regOrder []int   // tile indices, heaviest first
 	posReg   []int16 // foreground position -> tile index
 	damaged  []bool  // tile lost enough pixels to hurt the picture
-	score    float64 // last VisualScore, cached by refreshDamage
+	score    float64 // visual score cached by refreshDamage
 }
 
 // NewEngine assigns equal chunks to the tokens.
@@ -242,19 +242,49 @@ func regionDamaged(n, bad int) bool {
 	return bad >= regionBadMin && bad*100 >= n*regionBadPct
 }
 
-// refreshDamage recounts the wrong pixels of every tile and flags the damaged
-// ones. It runs once per Step, before any token picks a pixel.
+// refreshDamage recounts every tile and caches the visual score.
+//
+// A tile is "damaged" when pixels we painted there are wrong again and the loss
+// is big enough to change what the picture reads as. Pixels that were never
+// painted are incompleteness rather than damage, so the first sweep keeps its
+// compact Hilbert order instead of everyone rushing to one tile.
 func (e *Engine) refreshDamage() {
+	totalPx, totalW := 0, 0
 	for r, n := range e.regN {
-		bad := 0
+		totalPx += n
+		totalW += e.regW[r]
+	}
+	missing, damagedW := 0, 0
+	for r, n := range e.regN {
+		overrun := 0
 		for _, p := range e.regPos[e.regStart[r] : e.regStart[r]+n] {
-			if e.needsPixel(int(p)) {
-				bad++
+			pos := int(p)
+			if !e.needsPixel(pos) {
+				continue
+			}
+			missing++
+			if e.attempted[pos] {
+				overrun++
 			}
 		}
-		e.regBad[r] = bad
-		e.damaged[r] = regionDamaged(n, bad)
+		e.regBad[r] = overrun
+		e.damaged[r] = regionDamaged(n, overrun)
+		if e.damaged[r] {
+			damagedW += e.regW[r]
+		}
 	}
+	if totalPx == 0 || totalW == 0 {
+		e.score = 1
+		return
+	}
+	score := float64(totalPx-missing)/float64(totalPx) - float64(damagedW)/float64(totalW)
+	if score < 0 {
+		score = 0
+	}
+	if score > 1 {
+		score = 1
+	}
+	e.score = score
 }
 
 // VisualScore estimates how much the board still looks like the target: the
@@ -262,35 +292,47 @@ func (e *Engine) refreshDamage() {
 // logo is intact and drops faster when tiles that carry the silhouette are
 // overrun.
 func (e *Engine) VisualScore() float64 {
-	totalPx, totalW := 0, 0
-	for r, n := range e.regN {
-		totalPx += n
-		totalW += e.regW[r]
-	}
-	if totalPx == 0 || totalW == 0 {
+	if len(e.regN) == 0 {
 		return 1
 	}
-	done, damagedW := 0, 0
-	for r, n := range e.regN {
-		bad := 0
+	e.refreshDamage()
+	return e.score
+}
+
+// repairDamaged picks a wrong pixel inside the heaviest damaged tile. Calling it
+// only after the token's own chunk is clean keeps the initial sweep compact;
+// afterwards the picture-level damage drives the repair order.
+func (e *Engine) repairDamaged(tk *Token, nowUs uint64) (int32, bool) {
+	bestPos := int32(-1)
+	bestCost := uint64(math.MaxUint64)
+	for _, r := range e.regOrder {
+		if !e.damaged[r] {
+			continue
+		}
+		n := e.regN[r]
 		for _, p := range e.regPos[e.regStart[r] : e.regStart[r]+n] {
-			if e.needsPixel(int(p)) {
-				bad++
+			pos := int(p)
+			idx := e.T.Idx[pos]
+			if e.pendingUntil[idx] > nowUs {
+				continue
+			}
+			if !e.needsPixel(pos) {
+				continue
+			}
+			cost := e.Rules.C0Us
+			if tk.HasBrush {
+				cost += e.Rules.KUs * uint64(manhattan(tk.BrushIdx, idx, e.T.W))
+			}
+			if cost < bestCost {
+				bestCost = cost
+				bestPos = int32(pos)
 			}
 		}
-		done += n - bad
-		if regionDamaged(n, bad) {
-			damagedW += e.regW[r]
+		if bestPos >= 0 {
+			return bestPos, true
 		}
 	}
-	score := float64(done)/float64(totalPx) - float64(damagedW)/float64(totalW)
-	if score < 0 {
-		score = 0
-	}
-	if score > 1 {
-		score = 1
-	}
-	return score
+	return -1, false
 }
 
 // layered reports whether the target has a distinct background layer.
@@ -362,6 +404,7 @@ func (e *Engine) SetTarget(t *Target) {
 	e.attempted = make([]bool, len(t.Idx))
 	e.fgTokens = len(e.Tokens)
 	e.lastN = len(e.Tokens)
+	e.buildRegions()
 	e.Repartition()
 }
 
@@ -394,22 +437,15 @@ func (e *Engine) ForegroundProgress() (done, total int) {
 }
 
 // desiredFGTokens decides how many tokens the logo keeps. It starts with all of
-// them, then hands tokens to the background as the logo fills in. A small crew
-// always stays behind to repair overwrites.
+// them, then hands tokens to the background as the logo looks more and more
+// complete. A small crew always stays behind to repair overwrites.
 func (e *Engine) desiredFGTokens() int {
+	p := e.score
 	n := len(e.Tokens)
 	if n == 0 || !e.layered() {
 		return n
 	}
-	fgN := e.T.PhaseEnd
-	done := 0
-	for pos := 0; pos < fgN; pos++ {
-		if !e.needsPixel(pos) {
-			done++
-		}
-	}
-	p := float64(done) / float64(fgN)
-	const handoff = 0.75
+	const handoff = 0.9
 	if p <= handoff {
 		return n
 	}
@@ -421,7 +457,7 @@ func (e *Engine) desiredFGTokens() int {
 		minFg = 0
 	}
 	frac := (p - handoff) / (1 - handoff)
-	fg := n - int(frac*float64(n-minFg))
+	fg := n - int(math.Round(frac*float64(n-minFg)))
 	if fg < minFg {
 		fg = minFg
 	}
@@ -431,8 +467,11 @@ func (e *Engine) desiredFGTokens() int {
 	return fg
 }
 
-// refreshQuota recomputes the layer split and repartitions when it changes.
+// refreshQuota recomputes the layer split and repartitions when it changes. The
+// visual score (and the per-tile damage it produces) is refreshed first, so the
+// handoff and the repair order both see the current picture.
 func (e *Engine) refreshQuota() {
+	e.refreshDamage()
 	q := e.desiredFGTokens()
 	if q == e.fgTokens && len(e.Tokens) == e.lastN {
 		return
@@ -574,6 +613,14 @@ func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
 	}
 	if end > e.T.Len() {
 		end = e.T.Len()
+	}
+	// A token whose own chunk is clean first restores the heaviest tile that
+	// already looks broken: holes in the outline destroy the silhouette, while
+	// stray wrong pixels in flat areas barely change what the picture reads as.
+	if start < e.T.ForegroundCount() {
+		if pos, ok := e.repairDamaged(tk, nowUs); ok {
+			return pos, true
+		}
 	}
 	for pos := start; pos < end; pos++ {
 		idx := e.T.Idx[pos]
