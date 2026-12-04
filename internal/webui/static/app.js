@@ -87,11 +87,52 @@ async function loadStats() {
   } catch (_) { /* ignore */ }
 }
 
+let lastShape = null;
+let adjustKind = "";
+let adjustStart = 0;
+let adjustHidden = false;
+
+/* How long the repaint bar stays around after the picture is moved or resized.
+   A contested area may never reach 100%, so the bar cannot rely on that alone. */
+const ADJUST_MAX_MS = 15 * 60 * 1000;
+
+/* The bot reports the picture's position and size. When either changes the bot
+   has just moved or resized the picture and every pixel has to be painted
+   again, so show how far the new layout has progressed. */
+function noteAdjustment(s) {
+  const first = lastShape === null;
+  const prev = lastShape;
+  const moved = !first && (s.pos_x !== prev.x || s.pos_y !== prev.y);
+  const resized = !first && (s.img_w !== prev.w || s.img_h !== prev.h || s.scale !== prev.scale);
+  lastShape = { x: s.pos_x, y: s.pos_y, w: s.img_w, h: s.img_h, scale: s.scale };
+  if (moved || resized) {
+    adjustKind = resized ? "大小" : "位置";
+    adjustStart = Date.now();
+    adjustHidden = false;
+  }
+  const box = $("#adjust-progress");
+  if (first || !(s.fg_total > 0)) {
+    box.classList.add("hidden");
+    return;
+  }
+  const pct = Math.min(100, Math.round((s.fg_done / s.fg_total) * 100));
+  if (pct >= 100 || Date.now() - adjustStart > ADJUST_MAX_MS) adjustHidden = true;
+  if (adjustHidden || !adjustKind) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  $("#adjust-progress-label").textContent = `画面已调整${adjustKind}，正在按新布局重新绘制`;
+  $("#adjust-progress-value").textContent = `${pct}%`;
+  $("#adjust-progress-bar").style.width = `${pct}%`;
+}
+
 function renderPosition(s) {
   const has = s.img_w > 0 && s.img_h > 0;
   $("#stat-pos").textContent = has ? `${s.pos_x}, ${s.pos_y}` : "–";
   $("#map-origin").textContent = has ? `${s.pos_x}, ${s.pos_y}` : "–";
   $("#map-size").textContent = has ? `${s.img_w} × ${s.img_h}` : "–";
+  noteAdjustment(s);
 
   const box = $("#board-box");
   const canvas = $("#board-canvas");

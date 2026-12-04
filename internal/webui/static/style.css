@@ -199,6 +199,36 @@ a:hover { text-decoration: underline; }
   font-variant-numeric: tabular-nums;
 }
 
+/* Repaint progress shown right after the picture is moved or resized. */
+.adjust-progress {
+  margin: 0 0 12px;
+  padding: 10px 13px;
+  border: 1px solid #c7d7fe;
+  background: #f2f6ff;
+}
+.adjust-progress.hidden { display: none; }
+.adjust-progress-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 7px;
+  font-size: 13px;
+  color: var(--accent);
+}
+.adjust-progress-head .mono { color: var(--accent); font-weight: 600; }
+.adjust-progress-track {
+  height: 8px;
+  background: #dde6f9;
+  overflow: hidden;
+}
+.adjust-progress-bar {
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.5s ease;
+}
+
 .board-canvas {
   position: relative;
   border: 1px solid var(--line-strong);
