@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -283,6 +284,20 @@ func (s *Store) Lookup(id string) *TokenState {
 func Masked(secret [16]byte) string {
 	h := hex.EncodeToString(secret[:])
 	return h[:4] + "…" + h[len(h)-4:]
+}
+
+// MaskUID hides the middle digits of a Luogu UID for public listings, e.g.
+// 123456 becomes "12**56". Very short UIDs keep at most one digit.
+func MaskUID(uid uint32) string {
+	s := strconv.FormatUint(uint64(uid), 10)
+	keep := 2
+	if len(s) <= 4 {
+		keep = 1
+	}
+	if len(s) <= keep*2 {
+		return strings.Repeat("*", len(s))
+	}
+	return s[:keep] + strings.Repeat("*", len(s)-keep*2) + s[len(s)-keep:]
 }
 
 // OnBind updates the binding status of a token.

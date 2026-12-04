@@ -192,6 +192,23 @@ func TestStoreMasked(t *testing.T) {
 	}
 }
 
+func TestMaskUID(t *testing.T) {
+	cases := map[uint32]string{
+		1:       "*",
+		12:      "**",
+		123:     "1*3",
+		1234:    "1**4",
+		12345:   "12*45",
+		123456:  "12**56",
+		1234567: "12***67",
+	}
+	for uid, want := range cases {
+		if got := MaskUID(uid); got != want {
+			t.Errorf("MaskUID(%d) = %q, want %q", uid, got, want)
+		}
+	}
+}
+
 func TestParseToken(t *testing.T) {
 	if _, err := parseToken("zz"); err == nil {
 		t.Fatal("expected error for bad hex")

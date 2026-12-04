@@ -298,7 +298,7 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 // keyView is the public (masked) view of a stored access key.
 type keyView struct {
 	Masked   string `json:"masked"`
-	UID      uint32 `json:"uid"`
+	UID      string `json:"uid"`
 	Added    int64  `json:"added"`
 	Claimed  int64  `json:"claimed,omitempty"`
 	HasToken bool   `json:"has_token"`
@@ -319,7 +319,7 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 	for _, k := range keys {
 		out = append(out, keyView{
 			Masked:   maskKey(k.Key),
-			UID:      k.UID,
+			UID:      MaskUID(k.UID),
 			Added:    k.Added,
 			Claimed:  k.Claimed,
 			HasToken: k.Token != "",
@@ -347,7 +347,7 @@ func (s *Server) handleReclaim(w http.ResponseWriter, r *http.Request) {
 // reclaimResult reports one access key's re-claim attempt.
 type reclaimResult struct {
 	Masked  string `json:"masked"`
-	UID     uint32 `json:"uid"`
+	UID     string `json:"uid"`
 	OK      bool   `json:"ok"`
 	Message string `json:"message"`
 }
@@ -364,7 +364,7 @@ func (s *Server) reclaimKeys() ([]reclaimResult, error) {
 		if k.Token != "" {
 			continue
 		}
-		res := reclaimResult{Masked: maskKey(k.Key), UID: k.UID}
+		res := reclaimResult{Masked: maskKey(k.Key), UID: MaskUID(k.UID)}
 		secret, err := setup.ClaimTokenWithKey(s.server, k.UID, k.Key)
 		if err != nil {
 			res.Message = "申请失败：" + err.Error()

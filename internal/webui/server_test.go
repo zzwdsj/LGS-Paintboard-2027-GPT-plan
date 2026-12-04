@@ -477,6 +477,7 @@ func TestKeysAndReclaim(t *testing.T) {
 		Count int `json:"count"`
 		Keys  []struct {
 			Masked   string `json:"masked"`
+			UID      string `json:"uid"`
 			HasToken bool   `json:"has_token"`
 		} `json:"keys"`
 	}
@@ -486,6 +487,9 @@ func TestKeysAndReclaim(t *testing.T) {
 	}
 	if strings.Contains(list.Keys[0].Masked, "abcdef") {
 		t.Fatalf("key should be masked, got %q", list.Keys[0].Masked)
+	}
+	if list.Keys[0].UID != "**" {
+		t.Fatalf("uid should be masked, got %q", list.Keys[0].UID)
 	}
 
 	w = do(t, h, "POST", "/api/reclaim", "")
@@ -498,6 +502,9 @@ func TestKeysAndReclaim(t *testing.T) {
 	json.Unmarshal(w.Body.Bytes(), &rec)
 	if len(rec.Results) != 1 || !rec.Results[0].OK {
 		t.Fatalf("reclaim results = %+v", rec.Results)
+	}
+	if rec.Results[0].UID != "**" {
+		t.Fatalf("reclaim uid should be masked, got %q", rec.Results[0].UID)
 	}
 	if !store.Exists(mustParse(t, spoken)) {
 		t.Fatal("reclaimed token should be queued")
