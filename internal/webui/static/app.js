@@ -102,24 +102,28 @@ async function submitCredentials() {
         tokens.forEach((t, i) => results.set(t, (data.results || [])[i] || { masked: "", ok: false, message: "未处理" }));
       }
     }
-    for (const key of keys) {
+    if (keys.length > 0) {
       const r = await fetch("/api/claim", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ uid: Number(uid), access_key: key }),
+        body: JSON.stringify({ uid: Number(uid), access_keys: keys }),
       });
       const data = await r.json();
       if (!r.ok) {
-        results.set(key, { masked: "", ok: false, message: data.error || "申请失败" });
+        const msg = data.error || "申请失败";
+        keys.forEach((k) => results.set(k, { masked: "", ok: false, message: msg }));
       } else {
-        const res = data.result || { masked: "", ok: false, message: "申请失败" };
-        if (data.stored && res.message && !res.message.includes("单独保存")) {
-          res.message += "；Access Key 已单独保存";
-        }
-        results.set(key, res);
-        if (data.paint_token) {
-          $("#log-token").value = data.paint_token;
-        }
+        const list = data.results || [];
+        keys.forEach((k, i) => {
+          const res = list[i] || { masked: "", ok: false, message: "未处理" };
+          if (res.stored && res.message && !res.message.includes("单独保存")) {
+            res.message += "；Access Key 已单独保存";
+          }
+          results.set(k, res);
+          if (res.paint_token) {
+            $("#log-token").value = res.paint_token;
+          }
+        });
       }
     }
   } catch (_) {
@@ -131,6 +135,7 @@ async function submitCredentials() {
   btn.disabled = false;
   btn.textContent = "提交";
   loadStats();
+  loadKeys();
 }
 
 function showResults(results, ul = $("#claim-results")) {
@@ -144,6 +149,76 @@ function showResults(results, ul = $("#claim-results")) {
     ul.appendChild(li);
   }
 }
+
+/* ---------- stored access keys ---------- */
+
+async function loadKeys() {
+  let data;
+  try {
+    const r = await fetch("/api/keys", { cache: "no-store" });
+    if (!r.ok) return;
+    data = await r.json();
+  } catch (_) {
+    return;
+  }
+  const keys = data.keys || [];
+  $("#stat-keys").textContent = (data.count || 0).toLocaleString("zh-CN");
+  const ul = $("#key-list");
+  const empty = $("#key-empty");
+  ul.innerHTML = "";
+  if (keys.length === 0) {
+    empty.classList.remove("hidden");
+    return;
+  }
+  empty.classList.add("hidden");
+  for (const k of keys) {
+    const li = document.createElement("li");
+    const state = k.has_token ? "已换取 token" : (k.claimed ? "待重新申请" : "待申请");
+    const cls = k.has_token ? "ok" : (k.claimed ? "warn" : "");
+    li.innerHTML =
+      `<span class="mono">${escapeHTML(k.masked)}</span>` +
+      `<span class="key-uid">UID ${escapeHTML(String(k.uid))}</span>` +
+      `<span class="pill ${cls}">${state}</span>` +
+      `<span class="key-time mono">${fmtTime(k.added)}</span>`;
+    ul.appendChild(li);
+  }
+}
+
+$("#keys-refresh").addEventListener("click", loadKeys);
+
+$("#reclaim-btn").addEventListener("click", async () => {
+  const btn = $("#reclaim-btn");
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = "申请中…";
+  try {
+    const r = await fetch("/api/reclaim", { method: "POST" });
+    const data = await r.json();
+    if (!r.ok) {
+      showResults([{ masked: "", ok: false, message: data.error || "申请失败" }]);
+    } else {
+      const list = data.results || [];
+      if (list.length === 0) {
+        showResults([{ masked: "", ok: true, status: "queued", message: "所有 Access Key 都已换过 token，无需重新申请" }]);
+      } else {
+        showResults(list.map((x) => ({
+          masked: x.masked,
+          ok: x.ok,
+          status: x.ok ? "queued" : "",
+          message: `UID ${x.uid} · ${x.message}`,
+        })));
+      }
+    }
+  } catch (_) {
+    showResults([{ masked: "", ok: false, message: "网络错误，请稍后重试" }]);
+  }
+  btn.disabled = false;
+  btn.textContent = old;
+  loadKeys();
+  loadStats();
+});
+
+loadKeys();
 
 /* ---------- painting log ---------- */
 

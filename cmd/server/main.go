@@ -161,6 +161,7 @@ func run() error {
 
 	stopStore := make(chan struct{})
 	go store.Run(stopStore)
+	go srv.ReclaimLoop(ctx, 2*time.Minute)
 
 	var runErr error
 	select {

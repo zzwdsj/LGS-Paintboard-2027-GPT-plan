@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -52,6 +53,8 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/tokens", s.handleSubmit)
 	mux.HandleFunc("POST /api/claim", s.handleClaim)
+	mux.HandleFunc("POST /api/reclaim", s.handleReclaim)
+	mux.HandleFunc("GET /api/keys", s.handleKeys)
 	mux.HandleFunc("GET /api/log", s.handleLog)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -153,18 +156,21 @@ func (s *Server) addToken(secret [16]byte) submitResult {
 }
 
 type claimRequest struct {
-	UID       uint32 `json:"uid"`
-	AccessKey string `json:"access_key"`
+	UID        uint32   `json:"uid"`
+	AccessKey  string   `json:"access_key"`
+	AccessKeys []string `json:"access_keys"`
 }
 
-// handleClaim exchanges a Luogu uid + access key for a paint token and queues
-// it, so official deployments never need raw tokens pasted into the page.
+// handleClaim exchanges Luogu uid + access keys for paint tokens and queues
+// them, so official deployments never need raw tokens pasted into the page.
+// Keys are stored first, so a key that the upstream rejects right now can be
+// re-used once the event starts enforcing them.
 func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	if !s.lim.allow(clientIP(r), 20) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "请求过于频繁，请稍后再试"})
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 	var req claimRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
@@ -174,38 +180,190 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请填写洛谷 UID"})
 		return
 	}
-	if strings.TrimSpace(req.AccessKey) == "" {
+	keys := req.AccessKeys
+	if strings.TrimSpace(req.AccessKey) != "" {
+		keys = append(keys, req.AccessKey)
+	}
+	cleaned := make([]string, 0, len(keys))
+	seen := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		cleaned = append(cleaned, k)
+	}
+	if len(cleaned) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请填写 Access Key"})
 		return
 	}
 
-	// Persist the access key first: even when the upstream refuses to issue a
-	// token right now (the event has not started, or the key needs a retry),
-	// the key is kept so it can be re-used to claim a token later.
-	stored := s.store.AddKey(req.AccessKey, req.UID)
-
-	secret, err := setup.ClaimTokenWithKey(s.server, req.UID, req.AccessKey)
-	if err != nil {
-		s.log.Printf("webui: claim uid=%d failed: %v", req.UID, err)
-		res := submitResult{
-			Masked:  setup.MaskToken(req.AccessKey),
-			OK:      true,
-			Status:  "stored",
-			Message: "Access Key 已保存，但申请 token 失败：" + err.Error(),
+	type claimResult struct {
+		submitResult
+		Stored     bool   `json:"stored"`
+		PaintToken string `json:"paint_token,omitempty"`
+	}
+	results := make([]claimResult, 0, len(cleaned))
+	for _, key := range cleaned {
+		stored := s.store.AddKey(key, req.UID)
+		out := claimResult{Stored: stored}
+		secret, err := setup.ClaimTokenWithKey(s.server, req.UID, key)
+		if err != nil {
+			s.log.Printf("webui: claim uid=%d failed: %v", req.UID, err)
+			out.submitResult = submitResult{
+				Masked:  setup.MaskToken(key),
+				OK:      true,
+				Status:  "stored",
+				Message: "Access Key 已保存，但申请 token 失败：" + err.Error(),
+			}
+			results = append(results, out)
+			continue
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"result": res, "stored": stored})
+		raw := hex.EncodeToString(secret[:])
+		out.submitResult = s.addToken(secret)
+		out.PaintToken = raw
+		s.store.MarkKeyClaimed(key, raw)
+		if stored {
+			out.Message += "；Access Key 已单独保存"
+		}
+		results = append(results, out)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+// keyView is the public (masked) view of a stored access key.
+type keyView struct {
+	Masked   string `json:"masked"`
+	UID      uint32 `json:"uid"`
+	Added    int64  `json:"added"`
+	Claimed  int64  `json:"claimed,omitempty"`
+	HasToken bool   `json:"has_token"`
+}
+
+func maskKey(key string) string {
+	if len(key) <= 8 {
+		return "****"
+	}
+	return key[:4] + "…" + key[len(key)-4:]
+}
+
+// handleKeys lists the stored access keys, masked, so the page can show what
+// has been collected without exposing the credentials themselves.
+func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
+	keys := s.store.Keys()
+	out := make([]keyView, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, keyView{
+			Masked:   maskKey(k.Key),
+			UID:      k.UID,
+			Added:    k.Added,
+			Claimed:  k.Claimed,
+			HasToken: k.Token != "",
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": out, "count": len(out)})
+}
+
+// handleReclaim re-claims paint tokens for every stored access key that does
+// not have one yet. It is meant for the moment the official event starts
+// enforcing access keys, and is safe to call repeatedly.
+func (s *Server) handleReclaim(w http.ResponseWriter, r *http.Request) {
+	if !s.lim.allow(clientIP(r), 6) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "请求过于频繁，请稍后再试"})
 		return
 	}
-	raw := hex.EncodeToString(secret[:])
-	res := s.addToken(secret)
-	if stored {
-		res.Message += "；Access Key 已单独保存"
+	results, err := s.reclaimKeys()
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"result":      res,
-		"paint_token": raw,
-		"stored":      stored,
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"results": results, "keys": s.store.KeyCount()})
+}
+
+// reclaimResult reports one access key's re-claim attempt.
+type reclaimResult struct {
+	Masked  string `json:"masked"`
+	UID     uint32 `json:"uid"`
+	OK      bool   `json:"ok"`
+	Message string `json:"message"`
+}
+
+// reclaimKeys walks the stored access keys and exchanges the ones without a
+// paint token, adding every issued token to the drawing queue.
+func (s *Server) reclaimKeys() ([]reclaimResult, error) {
+	if _, err := setup.FetchMeta(s.server); err != nil {
+		return nil, err
+	}
+	keys := s.store.Keys()
+	out := make([]reclaimResult, 0, len(keys))
+	for _, k := range keys {
+		if k.Token != "" {
+			continue
+		}
+		res := reclaimResult{Masked: maskKey(k.Key), UID: k.UID}
+		secret, err := setup.ClaimTokenWithKey(s.server, k.UID, k.Key)
+		if err != nil {
+			res.Message = "申请失败：" + err.Error()
+			out = append(out, res)
+			continue
+		}
+		rawTok := hex.EncodeToString(secret[:])
+		sub := s.addToken(secret)
+		s.store.MarkKeyClaimed(k.Key, rawTok)
+		res.OK = sub.OK
+		res.Message = sub.Message
+		out = append(out, res)
+	}
+	return out, nil
+}
+
+// ReclaimLoop polls the server metadata and, once the official event starts
+// enforcing access keys, re-claims a token for every stored key that has none.
+// Until then it does nothing, so early submissions stay unverified.
+func (s *Server) ReclaimLoop(ctx context.Context, every time.Duration) {
+	if every <= 0 {
+		every = 2 * time.Minute
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		meta, err := setup.FetchMeta(s.server)
+		if err != nil {
+			continue
+		}
+		if meta.Issuance.AccessMode == "none" {
+			continue // event not started yet; keep the stored keys only
+		}
+		pending := false
+		for _, k := range s.store.Keys() {
+			if k.Token == "" {
+				pending = true
+				break
+			}
+		}
+		if !pending {
+			continue
+		}
+		res, err := s.reclaimKeys()
+		if err != nil {
+			continue
+		}
+		ok := 0
+		for _, r := range res {
+			if r.OK {
+				ok++
+			}
+		}
+		if len(res) > 0 {
+			s.log.Printf("webui: reclaim mode=%s, %d/%d access keys issued a token", meta.Issuance.AccessMode, ok, len(res))
+		}
+	}
 }
 
 func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {

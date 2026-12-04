@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>洛谷冬日画板GPT计划</title>
-<link rel="stylesheet" href="/style.css?v=5">
+<link rel="stylesheet" href="/style.css?v=6">
 <link rel="icon" href="/target.png">
 </head>
 <body>
@@ -61,6 +61,19 @@
     </div>
 
     <ul class="results" id="claim-results"></ul>
+
+    <div class="key-block">
+      <div class="panel-head">
+        <h2>已保存的 Access Key</h2>
+        <span class="key-tools">
+          <button class="link-btn" id="reclaim-btn">重新申请 token</button>
+          <button class="link-btn" id="keys-refresh">刷新</button>
+        </span>
+      </div>
+      <p class="hint">Access Key 与 token 分开保存，正式活动开始、官方启用 Access Key 校验后会自动用它重新申请 token。</p>
+      <ul class="key-list" id="key-list"></ul>
+      <p class="empty" id="key-empty">还没有保存 Access Key。</p>
+    </div>
   </section>
 
   <section class="panel hidden" id="panel-logs">
@@ -95,6 +108,6 @@
   </div>
 </footer>
 
-<script src="/app.js?v=5"></script>
+<script src="/app.js?v=6"></script>
 </body>
 </html>

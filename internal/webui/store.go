@@ -50,9 +50,11 @@ type tokenFile struct {
 // AccessKey is a submitted Luogu access key. It is kept so the paint token can
 // be re-claimed when the official event starts enforcing access keys.
 type AccessKey struct {
-	Key   string `json:"key"`
-	UID   uint32 `json:"uid"`
-	Added int64  `json:"added"`
+	Key     string `json:"key"`
+	UID     uint32 `json:"uid"`
+	Added   int64  `json:"added"`
+	Token   string `json:"token,omitempty"` // paint token obtained from this key
+	Claimed int64  `json:"claimed,omitempty"`
 }
 
 // Store keeps submitted tokens, access keys and their recent paint logs,
@@ -165,6 +167,30 @@ func (s *Store) KeyCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.keys)
+}
+
+// Keys returns a copy of the stored access keys, oldest first.
+func (s *Store) Keys() []AccessKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]AccessKey(nil), s.keys...)
+}
+
+// MarkKeyClaimed records the paint token obtained from an access key so a
+// later restart knows the key was already exchanged.
+func (s *Store) MarkKeyClaimed(key, token string) {
+	key = strings.TrimSpace(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.keys {
+		if s.keys[i].Key != key {
+			continue
+		}
+		s.keys[i].Token = token
+		s.keys[i].Claimed = time.Now().UnixMilli()
+		s.persistKeysLocked()
+		return
+	}
 }
 
 // Add records a submitted token and persists the registry.

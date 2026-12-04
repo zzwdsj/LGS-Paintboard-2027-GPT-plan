@@ -259,20 +259,25 @@ func TestClaimWithAccessKey(t *testing.T) {
 		t.Fatalf("claim status = %d body=%s", w.Code, w.Body.String())
 	}
 	var resp struct {
-		Result     submitResult `json:"result"`
-		PaintToken string       `json:"paint_token"`
+		Results []struct {
+			submitResult
+			PaintToken string `json:"paint_token"`
+		} `json:"results"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
+	if len(resp.Results) != 1 {
+		t.Fatalf("results = %+v", resp.Results)
+	}
 	if gotUID != 12345 || gotKey != "good-key" {
 		t.Fatalf("upstream saw uid=%d key=%q", gotUID, gotKey)
 	}
-	if !resp.Result.OK || resp.Result.Status != "queued" {
-		t.Fatalf("claim result = %+v", resp.Result)
+	if !resp.Results[0].OK || resp.Results[0].Status != "queued" {
+		t.Fatalf("claim result = %+v", resp.Results[0])
 	}
-	if resp.PaintToken != spoken {
-		t.Fatalf("paint_token = %q, want %q", resp.PaintToken, spoken)
+	if resp.Results[0].PaintToken != spoken {
+		t.Fatalf("paint_token = %q, want %q", resp.Results[0].PaintToken, spoken)
 	}
 	if !store.Exists(mustParse(t, spoken)) {
 		t.Fatal("claimed token should be stored")
@@ -298,6 +303,132 @@ func TestClaimWithAccessKey(t *testing.T) {
 	}
 	if store.KeyCount() != 2 {
 		t.Fatalf("access keys = %d, want 2", store.KeyCount())
+	}
+
+	// A batch of keys is accepted and answered in order.
+	store2, err := NewStore(t.TempDir(), 8, 6, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2, err := NewServer(store2, bot, log.New(io.Discard, "", 0), upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = do(t, srv2.Handler(), "POST", "/api/claim",
+		`{"uid":9,"access_keys":["good-key","bad","good-key"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("batch claim = %d body=%s", w.Code, w.Body.String())
+	}
+	var batch struct {
+		Results []struct {
+			OK         bool   `json:"ok"`
+			Status     string `json:"status"`
+			PaintToken string `json:"paint_token"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &batch); err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Results) != 2 {
+		t.Fatalf("batch results = %+v", batch.Results)
+	}
+	if batch.Results[0].PaintToken != spoken || batch.Results[1].Status != "stored" {
+		t.Fatalf("batch results = %+v", batch.Results)
+	}
+	if store2.KeyCount() != 2 {
+		t.Fatalf("batch stored keys = %d, want 2", store2.KeyCount())
+	}
+}
+
+// TestKeysAndReclaim covers the stored-key listing and the re-claim flow used
+// when the official event starts enforcing access keys.
+func TestKeysAndReclaim(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	tgt := pb.BuildTarget(8, 6, func(x, y int) (uint32, bool) { return pb.RGBA(0, 0, 0), true })
+	bot := pb.New(pb.Config{Server: "https://example.invalid", Target: tgt, Logger: logger})
+
+	dir := t.TempDir()
+	store, err := NewStore(dir, 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// No keys yet.
+	store.AddKey("key-one-abcdef", 11)
+	store.AddKey("key-one-abcdef", 11) // duplicate is ignored
+	if store.KeyCount() != 1 {
+		t.Fatalf("keys = %d, want 1", store.KeyCount())
+	}
+
+	// Keys survive a restart so they can be re-used later.
+	reloaded, err := NewStore(dir, 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.KeyCount() != 1 || reloaded.Keys()[0].UID != 11 {
+		t.Fatalf("reloaded keys = %+v", reloaded.Keys())
+	}
+
+	spoken := tokenHex(0x5b)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/meta":
+			io.WriteString(w, `{"protocol":1,"board":{"width":8,"height":6},"issuance":{"access_mode":"key"}}`)
+		case "/api/paint-token":
+			io.WriteString(w, `{"paint_token":"`+spoken+`"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	srv, err := NewServer(store, bot, logger, upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	w := do(t, h, "GET", "/api/keys", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("keys status = %d", w.Code)
+	}
+	var list struct {
+		Count int `json:"count"`
+		Keys  []struct {
+			Masked   string `json:"masked"`
+			HasToken bool   `json:"has_token"`
+		} `json:"keys"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &list)
+	if list.Count != 1 || len(list.Keys) != 1 || list.Keys[0].HasToken {
+		t.Fatalf("keys = %+v", list)
+	}
+	if strings.Contains(list.Keys[0].Masked, "abcdef") {
+		t.Fatalf("key should be masked, got %q", list.Keys[0].Masked)
+	}
+
+	w = do(t, h, "POST", "/api/reclaim", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("reclaim status = %d body=%s", w.Code, w.Body.String())
+	}
+	var rec struct {
+		Results []reclaimResult `json:"results"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &rec)
+	if len(rec.Results) != 1 || !rec.Results[0].OK {
+		t.Fatalf("reclaim results = %+v", rec.Results)
+	}
+	if !store.Exists(mustParse(t, spoken)) {
+		t.Fatal("reclaimed token should be queued")
+	}
+	if _, total := bot.Bound(); total != 1 {
+		t.Fatalf("bot tokens = %d, want 1", total)
+	}
+	// A second pass has nothing left to exchange.
+	w = do(t, h, "POST", "/api/reclaim", "")
+	json.Unmarshal(w.Body.Bytes(), &rec)
+	if len(rec.Results) != 0 {
+		t.Fatalf("second reclaim = %+v", rec.Results)
 	}
 }
 
