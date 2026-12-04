@@ -39,6 +39,9 @@ type Server struct {
 	mode     string // upstream issuance.access_mode, cached for accessModeTTL
 	modeTime time.Time
 	modeHook func(string) // called when the cached mode changes
+
+	captionScaleMu   sync.Mutex
+	captionScaleHook func(float64) // called when the admin saves a caption font scale
 }
 
 // NewServer wires the UI to a running bot. server is the paintboard base URL
@@ -406,6 +409,24 @@ func (s *Server) SetAccessModeHook(fn func(string)) {
 	s.modeMu.Lock()
 	s.modeHook = fn
 	s.modeMu.Unlock()
+}
+
+// SetCaptionScaleHook installs a callback that runs whenever the admin saves a
+// new on-canvas caption font multiplier. The host applies it and rebuilds the
+// target so the change is visible immediately.
+func (s *Server) SetCaptionScaleHook(fn func(float64)) {
+	s.captionScaleMu.Lock()
+	s.captionScaleHook = fn
+	s.captionScaleMu.Unlock()
+}
+
+func (s *Server) applyCaptionScale(v float64) {
+	s.captionScaleMu.Lock()
+	hook := s.captionScaleHook
+	s.captionScaleMu.Unlock()
+	if hook != nil {
+		hook(v)
+	}
 }
 
 func (s *Server) cacheAccessMode(mode string) {

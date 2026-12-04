@@ -95,6 +95,10 @@ type Config struct {
 	Scale      float64
 	PxPerToken int
 	MaxScale   float64
+	// CaptionScale multiplies the on-canvas caption font size (0 or 1 keeps the
+	// default). The bot only reports it through Policy; the host applies it when
+	// rebuilding the target.
+	CaptionScale float64
 }
 
 // Bot keeps one WebSocket connection alive and paints the target picture.
@@ -226,6 +230,9 @@ func New(cfg Config) *Bot {
 	}
 	if cfg.MaxScale < b.cfg.Scale {
 		b.cfg.MaxScale = b.cfg.Scale
+	}
+	if b.cfg.CaptionScale <= 0 {
+		b.cfg.CaptionScale = 1
 	}
 	b.scale = b.cfg.Scale
 	b.sizePending = cfg.Rebuild != nil && cfg.PxPerToken > 0

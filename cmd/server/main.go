@@ -99,8 +99,24 @@ func run() error {
 		}
 		return ""
 	}
+	// captionScale multiplies the on-canvas caption font size. It is adjustable
+	// from the admin page and survives restarts through the saved policy.
+	captionScale := new(atomic.Pointer[float64])
+	setCaptionScale := func(v float64) {
+		if v <= 0 {
+			v = 1
+		}
+		captionScale.Store(&v)
+	}
+	setCaptionScale(1)
+	captionScaleNow := func() float64 {
+		if p := captionScale.Load(); p != nil {
+			return *p
+		}
+		return 1
+	}
 	setCaption(meta.Issuance.AccessMode)
-	tgt, err := setup.BuildTargetWithCaption(w, h, *target, *rectRaw, *colorRaw, *bgRaw, *scale, startX, startY, *halo, captionNow())
+	tgt, err := setup.BuildTargetWithCaptionScale(w, h, *target, *rectRaw, *colorRaw, *bgRaw, *scale, startX, startY, *halo, captionNow(), captionScaleNow())
 	if err != nil {
 		return err
 	}
@@ -142,7 +158,7 @@ func run() error {
 	// Rebuilding is always available so the test-phase caption can be dropped
 	// when the official event starts and later resizes keep the same shape.
 	cfg.Rebuild = func(scale float64, x, y int) (*pb.Target, error) {
-		return setup.BuildTargetWithCaption(w, h, *target, *rectRaw, *colorRaw, *bgRaw, scale, x, y, *halo, captionNow())
+		return setup.BuildTargetWithCaptionScale(w, h, *target, *rectRaw, *colorRaw, *bgRaw, scale, x, y, *halo, captionNow(), captionScaleNow())
 	}
 	cfg.Scale = *scale
 	cfg.MaxScale = *maxScale
@@ -162,6 +178,10 @@ func run() error {
 	// tuning survives a restart.
 	if p, ok := store.LoadPolicy(); ok {
 		bot.SetPolicy(p)
+		if p.CaptionScale > 0 {
+			setCaptionScale(p.CaptionScale)
+			bot.RefreshTarget()
+		}
 	}
 
 	srv, err := webui.NewServer(store, bot, logger, *server, strings.TrimSpace(*adminPwd))
@@ -174,6 +194,12 @@ func run() error {
 		if setCaption(mode) {
 			bot.RefreshTarget()
 		}
+	})
+	// Changing the caption font size rebuilds the target so the new glyph size
+	// takes effect immediately.
+	srv.SetCaptionScaleHook(func(v float64) {
+		setCaptionScale(v)
+		bot.RefreshTarget()
 	})
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

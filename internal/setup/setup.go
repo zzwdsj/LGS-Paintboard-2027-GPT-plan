@@ -186,13 +186,20 @@ func BuildTarget(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64,
 // drops the line and rebuilds the square plate around the badge alone.
 const TestCaption = "paint.zzwdsj.cc.cd"
 
-// BuildTargetWithCaption is BuildTarget with an optional caption drawn under
-// the figure, used in the test phase to show the project URL. The caption is
-// white and sits on the black square; its font scales with the figure (one font
-// pixel becomes several board cells), so the line keeps the same proportion to
-// the badge at every size and never grows wider than the figure when there is
-// room for that.
+// BuildTargetWithCaption is BuildTargetWithCaptionScale with the caption size
+// multiplier fixed at 1.
 func BuildTargetWithCaption(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64, xOff, yOff, halo int, caption string) (*pb.Target, error) {
+	return BuildTargetWithCaptionScale(w, h, path, rectRaw, colorRaw, bgRaw, scale, xOff, yOff, halo, caption, 1)
+}
+
+// BuildTargetWithCaptionScale is BuildTarget with an optional caption drawn
+// around the figure, used in the test phase to show the project URL. The text
+// is white and sits on the black square: one line sits above and below the
+// badge, and two more are rotated a quarter turn on its left and right. The
+// font scales with the figure (one font pixel becomes several board cells) and
+// captionScale multiplies that size, so the line keeps the same proportion to
+// the badge at every size while the admin can still tune the on-canvas text.
+func BuildTargetWithCaptionScale(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64, xOff, yOff, halo int, caption string, captionScale float64) (*pb.Target, error) {
 	if strings.TrimSpace(path) == "" && strings.TrimSpace(rectRaw) == "" {
 		return nil, errors.New("provide -target <image> or -rect x,y,w,h")
 	}
@@ -301,32 +308,36 @@ func BuildTargetWithCaption(w, h int, path, rectRaw, colorRaw, bgRaw string, sca
 	}
 	addHalo(grid, mask, w, h, halo, haloCol)
 	x0, y0, x1, y1, ok := maskBounds(mask, w, h)
-	var capX0, capY0, capX1, capY1 int
+	var capRects [][4]int
 	if ok && caption != "" {
-		cx0, cy0, cx1, cy1, drawn := drawCaption(grid, mask, w, h, x0, y0, x1, y1, caption)
+		boxes, drawn := drawCaptions(grid, mask, w, h, x0, y0, x1, y1, caption, captionScale)
 		// The caption is white like the badge, so it needs the same dark ring to
 		// be visible on the white canvas before the plate is painted.
 		addHalo(grid, mask, w, h, halo, haloCol)
 		x0, y0, x1, y1, _ = maskBounds(mask, w, h)
 		if drawn {
-			// Widen the box by the halo ring so the scheduler also keeps the
+			// Widen every box by the halo ring so the scheduler also keeps the
 			// outline that makes the white glyphs visible.
 			pad := halo
 			if pad < 0 {
 				pad = 0
 			}
-			capX0, capY0, capX1, capY1 = cx0-pad, cy0-pad, cx1+pad, cy1+pad
-			if capX0 < 0 {
-				capX0 = 0
-			}
-			if capY0 < 0 {
-				capY0 = 0
-			}
-			if capX1 > w {
-				capX1 = w
-			}
-			if capY1 > h {
-				capY1 = h
+			for _, b := range boxes {
+				bx0, by0 := b.X0-pad, b.Y0-pad
+				bx1, by1 := b.X1+pad, b.Y1+pad
+				if bx0 < 0 {
+					bx0 = 0
+				}
+				if by0 < 0 {
+					by0 = 0
+				}
+				if bx1 > w {
+					bx1 = w
+				}
+				if by1 > h {
+					by1 = h
+				}
+				capRects = append(capRects, [4]int{bx0, by0, bx1, by1})
 			}
 		}
 	}
@@ -356,7 +367,7 @@ func BuildTargetWithCaption(w, h int, path, rectRaw, colorRaw, bgRaw string, sca
 	t := withBackground()
 	t.SrcW, t.SrcH, t.OffX, t.OffY = srcW, srcH, offX, offY
 	t.BasePx = basePx
-	t.CaptionX0, t.CaptionY0, t.CaptionX1, t.CaptionY1 = capX0, capY0, capX1, capY1
+	t.CaptionRects = capRects
 	return t, nil
 }
 
@@ -414,99 +425,162 @@ func glyphColumns(rows [5]string) int {
 	return len(rows[0])
 }
 
-// drawCaption renders text as white cells below the figure box and returns the
-// text box (exclusive right/bottom edge). The font scales with the figure (one
-// font pixel becomes a small run of board cells), so the line keeps its
-// proportion to the badge at every size and grows with it. The black plate is
-// derived from the painted cells afterwards, so the caption always sits on it.
-func drawCaption(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text string) (int, int, int, int, bool) {
-	text = strings.TrimSpace(text)
-	if text == "" || x1 <= x0 || y1 <= y0 {
-		return 0, 0, 0, 0, false
-	}
-	runes := []rune(text)
-	cols := 0
-	for _, r := range runes {
-		if rows, ok := captionGlyphs[r]; ok {
-			cols += glyphColumns(rows) + 1 // glyph plus one blank column
-		} else {
-			cols += 4
-		}
-	}
-	if cols > 0 {
-		cols-- // no blank column after the last glyph
-	}
-	if cols <= 0 {
-		return 0, 0, 0, 0, false
-	}
-	figW := x1 - x0
-	if cols > w {
-		return 0, 0, 0, 0, false // not even a single-cell font fits on the board
-	}
-	// One glyph pixel is sized so the whole line is about as wide as the badge,
-	// which makes the caption shrink and grow together with the picture. For a
-	// badge that is too small for a readable line the font stays at one cell and
-	// the black plate widens to hold it.
-	cell := figW / cols
-	if cell < 1 {
-		cell = 1
-	}
-	if lim := w / cols; lim < cell {
-		cell = lim
-	}
-	if cell < 1 {
-		return 0, 0, 0, 0, false
-	}
-	textW, textH := cols*cell, 5*cell
-	gap := cell
-	if gap < 1 {
-		gap = 1
-	}
-	tx := x0 + (figW-textW)/2
-	if tx < 0 {
-		tx = 0
-	}
-	if tx+textW > w {
-		tx = w - textW
-	}
-	ty := y1 + gap
-	if ty+textH > h {
-		return 0, 0, 0, 0, false // no room below the figure
-	}
-	white := pb.RGBA(255, 255, 255)
-	pen := tx
-	for _, r := range runes {
+// captionBox is one caption text box in board pixels, exclusive right/bottom.
+type captionBox struct{ X0, Y0, X1, Y1 int }
+
+// captionGlyph is one glyph bitmap and the logical column it starts at.
+type captionGlyph struct {
+	rows [5]string
+	col  int
+}
+
+// layoutCaption splits text into glyphs and returns the total glyph columns,
+// including the one-column gap between glyphs but not after the last one.
+func layoutCaption(text string) ([]captionGlyph, int) {
+	var out []captionGlyph
+	col := 0
+	for _, r := range []rune(text) {
 		rows, ok := captionGlyphs[r]
 		if !ok {
-			pen += 4 * cell
+			col += 4
 			continue
 		}
-		gw := glyphColumns(rows)
-		for gy := 0; gy < 5; gy++ {
-			row := rows[gy]
-			for gx := 0; gx < gw && gx < len(row); gx++ {
-				if row[gx] != '#' {
-					continue
-				}
-				for dy := 0; dy < cell; dy++ {
-					py := ty + gy*cell + dy
-					if py < 0 || py >= h {
+		out = append(out, captionGlyph{rows: rows, col: col})
+		col += glyphColumns(rows) + 1
+	}
+	if col > 0 {
+		col--
+	}
+	return out, col
+}
+
+// drawCaptions renders text around the figure box: horizontal lines above and
+// below the badge, and quarter-turned lines on its left (reading bottom to top)
+// and right (top to bottom). fontScale multiplies the glyph size, so the admin
+// can tune the on-canvas text independently of the badge. A side is skipped
+// when the board has no room for it.
+func drawCaptions(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text string, fontScale float64) ([]captionBox, bool) {
+	text = strings.TrimSpace(text)
+	if text == "" || x1 <= x0 || y1 <= y0 {
+		return nil, false
+	}
+	if fontScale <= 0 {
+		fontScale = 1
+	}
+	glyphs, cols := layoutCaption(text)
+	if cols <= 0 {
+		return nil, false
+	}
+	figW, figH := x1-x0, y1-y0
+	white := pb.RGBA(255, 255, 255)
+	var boxes []captionBox
+
+	// cellFor sizes one glyph pixel so the whole line spans about span cells,
+	// then applies the admin multiplier while keeping the line inside limit.
+	cellFor := func(span, limit int) int {
+		cell := span / cols
+		if cell < 1 {
+			cell = 1
+		}
+		if lim := limit / cols; lim < cell {
+			cell = lim
+		}
+		if cell < 1 {
+			return 0
+		}
+		cell = int(math.Round(float64(cell) * fontScale))
+		if cell < 1 {
+			cell = 1
+		}
+		if lim := limit / cols; lim < cell {
+			cell = lim
+		}
+		if cell < 1 {
+			return 0
+		}
+		return cell
+	}
+	gapFor := func(cell int) int {
+		if cell < 1 {
+			return 1
+		}
+		return cell
+	}
+	paint := func(cell int, conv func(lx, ly int) (int, int)) {
+		for _, g := range glyphs {
+			gw := glyphColumns(g.rows)
+			for gy := 0; gy < 5; gy++ {
+				row := g.rows[gy]
+				for gx := 0; gx < gw && gx < len(row); gx++ {
+					if row[gx] != '#' {
 						continue
 					}
-					for dx := 0; dx < cell; dx++ {
-						px := pen + gx*cell + dx
-						if px < 0 || px >= w {
-							continue
-						}
-						grid[py*w+px] = white
-						mask[py*w+px] = true
-					}
+					px, py := conv(g.col+gx, gy)
+					fillBlock(grid, mask, w, h, px, py, cell, white)
 				}
 			}
 		}
-		pen += (gw + 1) * cell
 	}
-	return tx, ty, tx + textW, ty + textH, true
+
+	// Horizontal lines above and below the figure.
+	if cell := cellFor(figW, w); cell > 0 {
+		tw, th, gap := cols*cell, 5*cell, gapFor(cell)
+		tx := clampInt(x0+(figW-tw)/2, 0, w-tw)
+		if ty := y1 + gap; ty+th <= h {
+			paint(cell, func(lx, ly int) (int, int) { return tx + lx*cell, ty + ly*cell })
+			boxes = append(boxes, captionBox{tx, ty, tx + tw, ty + th})
+		}
+		if ty := y0 - gap - th; ty >= 0 {
+			paint(cell, func(lx, ly int) (int, int) { return tx + lx*cell, ty + ly*cell })
+			boxes = append(boxes, captionBox{tx, ty, tx + tw, ty + th})
+		}
+	}
+	// Quarter-turned lines on the left and right of the figure.
+	if cell := cellFor(figH, h); cell > 0 {
+		tl, tw, gap := cols*cell, 5*cell, gapFor(cell)
+		ty := clampInt(y0+(figH-tl)/2, 0, h-tl)
+		if tx := x0 - gap - tw; tx >= 0 {
+			paint(cell, func(lx, ly int) (int, int) { return tx + ly*cell, ty + (cols-1-lx)*cell })
+			boxes = append(boxes, captionBox{tx, ty, tx + tw, ty + tl})
+		}
+		if tx := x1 + gap; tx+tw <= w {
+			paint(cell, func(lx, ly int) (int, int) { return tx + (4-ly)*cell, ty + lx*cell })
+			boxes = append(boxes, captionBox{tx, ty, tx + tw, ty + tl})
+		}
+	}
+	return boxes, len(boxes) > 0
+}
+
+// fillBlock paints a cell×cell block with col, clipped to the board.
+func fillBlock(grid []uint32, mask []bool, w, h, px, py, cell int, col uint32) {
+	for dy := 0; dy < cell; dy++ {
+		y := py + dy
+		if y < 0 || y >= h {
+			continue
+		}
+		for dx := 0; dx < cell; dx++ {
+			x := px + dx
+			if x < 0 || x >= w {
+				continue
+			}
+			grid[y*w+x] = col
+			mask[y*w+x] = true
+		}
+	}
+}
+
+// clampInt keeps v within [lo, hi]; an empty range returns lo.
+func clampInt(v, lo, hi int) int {
+	if hi < lo {
+		return lo
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // squareBox widens a box to a square while staying inside the board, centred on

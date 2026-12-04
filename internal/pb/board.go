@@ -424,21 +424,26 @@ type Target struct {
 	// a small scale cannot skew the estimate.
 	BasePx int
 
-	// CaptionX0/CaptionY0/CaptionX1/CaptionY1 bound the optional caption under
-	// the figure (exclusive right/bottom edge). An empty box means the target
-	// has no caption. The scheduler reserves a small crew for the caption so the
-	// line stays readable while most tokens move on to the background.
-	CaptionX0, CaptionY0, CaptionX1, CaptionY1 int
+	// CaptionRects lists the text boxes of the optional caption drawn around
+	// the figure (x0,y0,x1,y1 with exclusive right/bottom edges). Text can sit
+	// above, below, left and right of the badge, so one bounding box would also
+	// cover the figure; the scheduler tests each box instead. An empty list
+	// means the target has no caption. A small crew is reserved for these cells
+	// so the text stays readable while most tokens move on to the rest.
+	CaptionRects [][4]int
 }
 
-// HasCaption reports whether the target carries a caption under the figure.
-func (t *Target) HasCaption() bool {
-	return t.CaptionX1 > t.CaptionX0 && t.CaptionY1 > t.CaptionY0
-}
+// HasCaption reports whether the target carries a caption around the figure.
+func (t *Target) HasCaption() bool { return len(t.CaptionRects) > 0 }
 
-// InCaption reports whether a board cell belongs to the caption box.
+// InCaption reports whether a board cell belongs to one of the caption boxes.
 func (t *Target) InCaption(x, y int) bool {
-	return t.HasCaption() && x >= t.CaptionX0 && x < t.CaptionX1 && y >= t.CaptionY0 && y < t.CaptionY1
+	for _, r := range t.CaptionRects {
+		if x >= r[0] && x < r[2] && y >= r[1] && y < r[3] {
+			return true
+		}
+	}
+	return false
 }
 
 // Len returns the number of target pixels.

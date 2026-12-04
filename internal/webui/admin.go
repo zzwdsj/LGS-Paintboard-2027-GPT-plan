@@ -505,6 +505,9 @@ func (s *Server) handleAdminPolicy(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "策略已应用但保存失败：" + err.Error()})
 			return
 		}
+		if req.CaptionScale > 0 {
+			s.applyCaptionScale(cur.CaptionScale)
+		}
 		s.log.Printf("admin: policy updated %+v", cur)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "policy": cur})
 	}

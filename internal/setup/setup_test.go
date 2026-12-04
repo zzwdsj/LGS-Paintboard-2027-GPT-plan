@@ -119,27 +119,39 @@ func TestBuildTargetBackgroundIsSquare(t *testing.T) {
 	}
 }
 
-func TestCaptionScalesWithFigure(t *testing.T) {
-	const w, h = 200, 60
-	measure := func(figW int) (int, int) {
+func TestCaptionDrawsOnAllFourSides(t *testing.T) {
+	const w, h = 400, 300
+	draw := func(figW, figH int, fontScale float64) []captionBox {
 		grid := make([]uint32, w*h)
 		mask := make([]bool, w*h)
-		drawCaption(grid, mask, w, h, 0, 10, figW, 30, TestCaption)
-		x0, y0, x1, y1, ok := maskBounds(mask, w, h)
-		if !ok {
-			t.Fatalf("figW=%d: caption not drawn", figW)
+		boxes, ok := drawCaptions(grid, mask, w, h, 100, 100, 100+figW, 100+figH, TestCaption, fontScale)
+		if !ok || len(boxes) != 4 {
+			t.Fatalf("fig %dx%d scale %.1f: boxes=%d ok=%v, want 4", figW, figH, fontScale, len(boxes), ok)
 		}
-		return x1 - x0, y1 - y0
+		return boxes
 	}
-	// One glyph pixel is figW/73 cells wide ('w' takes five columns), so the line
-	// spans exactly the figure width and its height doubles when the figure does.
-	smallW, smallH := measure(73)
-	largeW, largeH := measure(146)
-	if smallW != 73 || smallH != 5 {
-		t.Fatalf("small caption = %dx%d, want 73x5", smallW, smallH)
+	// One glyph pixel is figW/73 cells wide ('w' takes five columns), so the
+	// horizontal lines span the figure width and the vertical ones its height.
+	for _, size := range []int{73, 146} {
+		cell := size / 73
+		boxes := draw(size, size, 1)
+		for i, b := range boxes {
+			bw, bh := b.X1-b.X0, b.Y1-b.Y0
+			if i < 2 { // above and below
+				if bw != size || bh != 5*cell {
+					t.Fatalf("size %d: horizontal box %d = %dx%d, want %dx%d", size, i, bw, bh, size, 5*cell)
+				}
+				continue
+			}
+			if bw != 5*cell || bh != size {
+				t.Fatalf("size %d: vertical box %d = %dx%d, want %dx%d", size, i, bw, bh, 5*cell, size)
+			}
+		}
 	}
-	if largeW != 146 || largeH != 10 {
-		t.Fatalf("large caption = %dx%d, want 146x10", largeW, largeH)
+	// The admin multiplier scales the glyphs independently of the figure.
+	b := draw(73, 73, 2)[0]
+	if bw, bh := b.X1-b.X0, b.Y1-b.Y0; bw != 146 || bh != 10 {
+		t.Fatalf("2x caption = %dx%d, want 146x10", bw, bh)
 	}
 }
 
@@ -161,8 +173,8 @@ func TestBuildTargetCaptionOnlyInTestPhase(t *testing.T) {
 	}
 	_, py0, _, py1, _ := plain.ForegroundBounds()
 	_, ty0, _, ty1, _ := testPhase.ForegroundBounds()
-	if ty0 != py0 || ty1 <= py1 {
-		t.Fatalf("caption bounds = (%d,%d), want the figure top %d and a taller box than %d", ty0, ty1, py0, py1)
+	if ty0 >= py0 || ty1 <= py1 {
+		t.Fatalf("caption bounds = (%d,%d), want text above and below the figure (%d,%d)", ty0, ty1, py0, py1)
 	}
 	// The black plate has to hold the caption line as well.
 	if testPhase.PhaseEnd == 0 || testPhase.Len() <= testPhase.PhaseEnd {

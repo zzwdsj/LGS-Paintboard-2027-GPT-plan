@@ -13,6 +13,7 @@ type Policy struct {
 	MoveBadRatio float64 `json:"move_bad_ratio"` // overwrite ratio that triggers a move
 	MoveStep     int     `json:"move_step"`      // placement search grid in pixels
 	MoveMargin   int     `json:"move_margin"`    // placement margin from the board edge
+	CaptionScale float64 `json:"caption_scale"`  // on-canvas caption font multiplier, 0 = keep
 }
 
 // Policy returns the current runtime policy.
@@ -32,6 +33,7 @@ func (b *Bot) Policy() Policy {
 		MoveBadRatio: b.cfg.MoveBadRatio,
 		MoveStep:     b.cfg.MoveStep,
 		MoveMargin:   b.cfg.MoveMargin,
+		CaptionScale: b.cfg.CaptionScale,
 	}
 }
 
@@ -73,6 +75,9 @@ func (b *Bot) SetPolicy(p Policy) {
 	}
 	if p.MoveMargin > 0 {
 		b.cfg.MoveMargin = p.MoveMargin
+	}
+	if p.CaptionScale > 0 {
+		b.cfg.CaptionScale = p.CaptionScale
 	}
 	b.nextResize = time.Now()
 }

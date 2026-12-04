@@ -525,7 +525,7 @@ func TestCaptionCrewOwnsCaption(t *testing.T) {
 			}
 			return 0, true
 		})
-	tgt.CaptionX0, tgt.CaptionY0, tgt.CaptionX1, tgt.CaptionY1 = 2, capY, 14, capY+1
+	tgt.CaptionRects = [][4]int{{2, capY, 14, capY + 1}}
 	b := NewBoard(w, h)
 	var tokens []*Token
 	for i := 0; i < 12; i++ {

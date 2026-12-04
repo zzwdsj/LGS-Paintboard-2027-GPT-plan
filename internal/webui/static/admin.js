@@ -229,7 +229,7 @@ $("#force-resize").addEventListener("click", () =>
 
 let policyDirty = false;
 ["p-max-tokens", "p-scale", "p-max-scale", "p-px-token", "p-move-every",
- "p-move-bad", "p-move-step", "p-move-margin"].forEach((id) => {
+ "p-move-bad", "p-move-step", "p-move-margin", "p-caption-scale"].forEach((id) => {
   const el = document.getElementById(id);
   el.addEventListener("input", () => { policyDirty = true; });
 });
@@ -244,6 +244,7 @@ function fillPolicy(p) {
   $("#p-move-bad").value = p.move_bad_ratio ?? 0.5;
   $("#p-move-step").value = p.move_step ?? 20;
   $("#p-move-margin").value = p.move_margin ?? 8;
+  $("#p-caption-scale").value = p.caption_scale ?? 1;
 }
 
 async function loadPolicy() {
@@ -269,6 +270,7 @@ $("#policy-save").addEventListener("click", async () => {
     move_bad_ratio: Number($("#p-move-bad").value) || 0,
     move_step: Number($("#p-move-step").value) || 0,
     move_margin: Number($("#p-move-margin").value) || 0,
+    caption_scale: Number($("#p-caption-scale").value) || 0,
   };
   const pass = await askPassword("保存绘制策略会立即影响当前机器人，请输入管理员密码确认。");
   if (pass === null) return;
