@@ -52,6 +52,10 @@ type Config struct {
 	Debug   bool
 	Logger  *log.Logger
 
+	// MaxTokens caps how many tokens may hold a slot (0 = only the server's
+	// MaxSlots limit applies).
+	MaxTokens int
+
 	// OnBind, OnPaint and OnStats are invoked from the bot loop. They must not
 	// block; hand off expensive work to another goroutine.
 	OnBind  func(BindEvent)
@@ -75,6 +79,7 @@ type Bot struct {
 	clockOff int64   // server UNIX microseconds minus local UNIX microseconds
 	clocks   []int64 // recent (brush.t - local send time) samples
 	stopAt   time.Time
+	limit    int // max tokens to register, 0 = unlimited
 }
 
 const (
@@ -118,8 +123,11 @@ func New(cfg Config) *Bot {
 	if cfg.Logger == nil {
 		cfg.Logger = log.Default()
 	}
-	b := &Bot{cfg: cfg, log: cfg.Logger, board: NewBoard(cfg.Target.W, cfg.Target.H)}
+	b := &Bot{cfg: cfg, log: cfg.Logger, board: NewBoard(cfg.Target.W, cfg.Target.H), limit: cfg.MaxTokens}
 	for i := range cfg.Tokens {
+		if cfg.MaxTokens > 0 && i >= cfg.MaxTokens {
+			break
+		}
 		uid := uint32(0)
 		if i < len(cfg.UIDs) {
 			uid = cfg.UIDs[i]
@@ -147,6 +155,9 @@ func (b *Bot) AddToken(secret [16]byte) (uint16, bool) {
 		}
 	}
 	if b.rules != nil && len(b.toks) >= int(b.rules.MaxSlots) {
+		return 0, false
+	}
+	if b.limit > 0 && len(b.toks) >= b.limit {
 		return 0, false
 	}
 	used := make(map[uint16]bool, len(b.toks))

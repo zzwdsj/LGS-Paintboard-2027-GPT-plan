@@ -40,6 +40,7 @@ func run() error {
 		offX     = flag.Int("x", setup.EnvInt("PB_X", -1), "target x offset (-1 = centre)")
 		offY     = flag.Int("y", setup.EnvInt("PB_Y", -1), "target y offset (-1 = centre)")
 		public   = flag.Bool("public", setup.EnvBool("PB_PUBLIC", true), "subscribe to the public board stream")
+		maxToks  = flag.Int("max-tokens", setup.EnvInt("PB_MAX_TOKENS", 0), "max tokens to register for painting (0 = unlimited)")
 		dur      = flag.Duration("duration", setup.EnvDuration("PB_DURATION", 0), "bot run time (0 = forever)")
 		debug    = flag.Bool("debug", setup.EnvBool("PB_DEBUG", false), "log every paint, result, brush and sonar")
 	)
@@ -83,17 +84,18 @@ func run() error {
 	}
 
 	bot := pb.New(pb.Config{
-		Server:  *server,
-		Tokens:  secrets,
-		UIDs:    uidList,
-		Target:  tgt,
-		Public:  *public,
-		Timeout: *dur,
-		Debug:   *debug,
-		Logger:  logger,
-		OnBind:  store.OnBind,
-		OnPaint: store.OnPaint,
-		OnStats: store.SetStats,
+		Server:    *server,
+		Tokens:    secrets,
+		UIDs:      uidList,
+		Target:    tgt,
+		Public:    *public,
+		Timeout:   *dur,
+		Debug:     *debug,
+		Logger:    logger,
+		MaxTokens: *maxToks,
+		OnBind:    store.OnBind,
+		OnPaint:   store.OnPaint,
+		OnStats:   store.SetStats,
 	})
 	for _, t := range store.Persisted() {
 		bot.AddToken(t)
