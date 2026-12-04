@@ -22,17 +22,46 @@ jobs:
       - name: Build
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o paintboard-server ./cmd/server
 
+      - name: Check deploy secrets
+        run: |
+          missing=""
+          [ -z "${{ secrets.VPS_SSH_KEY }}" ] && missing="$missing VPS_SSH_KEY"
+          [ -z "${{ secrets.VPS_HOST }}" ] && missing="$missing VPS_HOST"
+          [ -z "${{ secrets.VPS_USER }}" ] && missing="$missing VPS_USER"
+          if [ -n "$missing" ]; then
+            echo "::error::缺少仓库 secrets:$missing。请到 Settings → Secrets and variables → Actions 添加后重新运行本工作流。"
+            exit 1
+          fi
+
       - name: Set up SSH
         run: |
           mkdir -p ~/.ssh
           printf '%s\n' "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/id_deploy
           chmod 600 ~/.ssh/id_deploy
-          ssh-keyscan -H "${{ secrets.VPS_HOST }}" >> ~/.ssh/known_hosts
+          ssh-keyscan -T 10 -H "${{ secrets.VPS_HOST }}" >> ~/.ssh/known_hosts
 
       - name: Upload binary
         run: |
           scp -i ~/.ssh/id_deploy paintboard-server \
             "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:/opt/paintboard/paintboard-server.new"
+
+      - name: Configure admin password
+        env:
+          ADMIN_PASSWORD: ${{ secrets.PB_ADMIN_PASSWORD }}
+        run: |
+          if [ -z "$ADMIN_PASSWORD" ]; then
+            echo "PB_ADMIN_PASSWORD 未配置，保留服务器上已有的密码设置"
+            exit 0
+          fi
+          printf 'PB_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD" | \
+            ssh -i ~/.ssh/id_deploy "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}" '
+              set -e
+              cd /opt/paintboard
+              touch paintboard.env
+              grep -v "^PB_ADMIN_PASSWORD=" paintboard.env > paintboard.env.new || true
+              cat >> paintboard.env.new
+              mv paintboard.env.new paintboard.env
+            '
 
       - name: Install and restart
         run: |
@@ -45,4 +74,12 @@ jobs:
             systemctl restart paintboard
             sleep 3
             systemctl is-active paintboard
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              if curl -fsS -o /dev/null http://127.0.0.1:8080/admin; then
+                echo "admin page reachable on :8080"
+                exit 0
+              fi
+              sleep 1
+            done
+            echo "::warning::服务已启动，但 127.0.0.1:8080/admin 未响应，请检查 PB_ADDR 或 nginx"
           '
