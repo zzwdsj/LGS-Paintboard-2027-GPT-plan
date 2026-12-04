@@ -284,10 +284,11 @@ func (b *Board) Belief(idx uint32) (uint32, bool) {
 	return b.bel[i], true
 }
 
-// Target is the picture we want to draw, in Hilbert-curve order.
+// Target is the picture we want to draw. The foreground is in Hilbert order;
+// the background is ordered in rings expanding away from the foreground.
 type Target struct {
 	W, H     int
-	Idx      []uint32 // pixel index, sorted along the Hilbert curve
+	Idx      []uint32 // pixel index, sorted in paint order
 	Colors   []uint32 // desired colour, parallel to Idx
 	Pos      []int32  // pixel index -> position in Idx, or -1
 	PhaseEnd int      // end of the foreground layer; 0 means single phase
@@ -402,6 +403,7 @@ func BuildLayeredTarget(w, h int, fg, bg func(x, y int) (uint32, bool)) *Target 
 	var bgItems []targetEntry
 	if bg != nil {
 		bgItems = collectTarget(w, h, bg)
+		orderBackgroundByDistance(bgItems, fgItems, w, h)
 	}
 	t := &Target{W: w, H: h, Pos: make([]int32, w*h), PhaseEnd: 0}
 	for i := range t.Pos {
@@ -421,6 +423,68 @@ func BuildLayeredTarget(w, h int, fg, bg func(x, y int) (uint32, bool)) *Target 
 		t.PhaseEnd = len(fgItems)
 	}
 	return t
+}
+
+// orderBackgroundByDistance reorders background pixels so they radiate away
+// from the foreground: pixels are grouped by grid distance to the nearest
+// foreground cell and kept in Hilbert order inside each ring.
+//
+// A thin, knot-like logo is mostly white strokes on a white canvas, and its
+// negative space (the holes between the strokes) is background. Filling the
+// board in plain Hilbert order starts in one corner and only reaches the logo
+// much later, so the logo sits on a white island for a long time. Rings invert
+// that: the holes enclosed by the strokes are one cell away and get darkened
+// first, the black halo grows outward from the silhouette, and all symmetric
+// lobes advance together instead of one at a time.
+func orderBackgroundByDistance(items, fg []targetEntry, w, h int) {
+	if len(items) == 0 || len(fg) == 0 {
+		return
+	}
+	dist := make([]int32, w*h)
+	for i := range dist {
+		dist[i] = -1
+	}
+	queue := make([]int32, 0, len(fg)*4)
+	for _, e := range fg {
+		if dist[e.idx] < 0 {
+			dist[e.idx] = 0
+			queue = append(queue, int32(e.idx))
+		}
+	}
+	// 8-neighbour BFS gives Chebyshev rings, which around a diagonal stroke
+	// look rounder than 4-neighbour Manhattan rings.
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		x, y := int(cur)%w, int(cur)/w
+		nd := dist[cur] + 1
+		for dy := -1; dy <= 1; dy++ {
+			ny := y + dy
+			if ny < 0 || ny >= h {
+				continue
+			}
+			for dx := -1; dx <= 1; dx++ {
+				if dx == 0 && dy == 0 {
+					continue
+				}
+				nx := x + dx
+				if nx < 0 || nx >= w {
+					continue
+				}
+				ni := int32(ny*w + nx)
+				if dist[ni] < 0 {
+					dist[ni] = nd
+					queue = append(queue, ni)
+				}
+			}
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		di, dj := dist[items[i].idx], dist[items[j].idx]
+		if di != dj {
+			return di < dj
+		}
+		return items[i].d < items[j].d
+	})
 }
 
 func maxInt(a, b int) int {

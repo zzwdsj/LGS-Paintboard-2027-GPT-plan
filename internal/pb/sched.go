@@ -17,16 +17,64 @@ type Token struct {
 	Pending     int    // outstanding paint records
 
 	ChunkStart, ChunkEnd int
-	LayerStart, LayerEnd int // the layer this token is allowed to repair globally
+	// Background work is dealt round-robin in fixed blocks of ChunkBlock
+	// entries, ChunkStride apart, so every token takes part in darkening the
+	// ring right around the logo instead of a single token owning it.
+	ChunkBlock, ChunkStride int
+	LayerStart, LayerEnd    int // the layer this token is allowed to repair globally
+}
+
+// chunkIter walks a token's chunk. A contiguous chunk is one range; a block
+// chunk skips the entries owned by the other background tokens.
+type chunkIter struct {
+	pos               int
+	blockStart, limit int
+	blockLen, stride  int
+	blocked           bool
+}
+
+func (tk *Token) chunkIter() chunkIter {
+	it := chunkIter{pos: tk.ChunkStart, blockStart: tk.ChunkStart, limit: tk.ChunkEnd}
+	if tk.ChunkStride > 0 && tk.ChunkBlock > 0 {
+		it.blocked = true
+		it.blockLen = tk.ChunkBlock
+		it.stride = tk.ChunkStride
+	}
+	return it
+}
+
+func (it *chunkIter) next() (int, bool) {
+	if it.blocked {
+		for {
+			if it.pos < it.blockStart+it.blockLen && it.pos < it.limit {
+				p := it.pos
+				it.pos++
+				return p, true
+			}
+			it.blockStart += it.stride
+			if it.blockStart >= it.limit {
+				return 0, false
+			}
+			it.pos = it.blockStart
+		}
+	}
+	if it.pos >= it.limit {
+		return 0, false
+	}
+	p := it.pos
+	it.pos++
+	return p, true
 }
 
 // Engine schedules near-optimal paints for a set of tokens.
 //
-// The target pixels are ordered along a Hilbert curve and cut into one
+// The foreground layer is ordered along a Hilbert curve and cut into one
 // contiguous chunk per token, so every token works in a compact area and rarely
-// pays the distance penalty. Once a chunk is clean a token joins an auction
-// that repairs known-wrong pixels inside its own layer, choosing the cheapest
-// one (base cooldown + distance) first.
+// pays the distance penalty. The background layer is ordered in rings around
+// the foreground and dealt out in round-robin blocks, so all tokens share the
+// work of darkening the silhouette's surroundings. Once a chunk is clean a
+// token joins an auction that repairs known-wrong pixels inside its own layer,
+// choosing the cheapest one (base cooldown + distance) first.
 //
 // A layered target is painted with a moving split: the logo owns every token
 // until most of it is covered, then tokens hand over to the background one by
@@ -75,6 +123,7 @@ func (e *Engine) Repartition() {
 		for i, tk := range e.Tokens {
 			tk.ChunkStart = i * fgN / n
 			tk.ChunkEnd = (i + 1) * fgN / n
+			tk.ChunkBlock, tk.ChunkStride = 0, 0
 			tk.LayerStart, tk.LayerEnd = 0, fgN
 		}
 		return
@@ -86,18 +135,34 @@ func (e *Engine) Repartition() {
 	if fq > n {
 		fq = n
 	}
+	bc := n - fq
+	// 128-entry blocks stay a compact arc of one ring, yet are small enough
+	// that every background token owns a piece of the rings right around the
+	// logo. With contiguous slices a single token would own that whole area and
+	// the silhouette would creep in at one token's pace. Very small backgrounds
+	// shrink the block so every token still gets a share.
+	const maxBgBlock = 128
 	bgN := e.T.Len() - fgN
+	bgBlock := maxBgBlock
+	if bc > 0 && bgN < bc*maxBgBlock {
+		bgBlock = (bgN + bc - 1) / bc
+		if bgBlock < 1 {
+			bgBlock = 1
+		}
+	}
 	for i, tk := range e.Tokens {
 		if i < fq {
 			tk.ChunkStart = i * fgN / fq
 			tk.ChunkEnd = (i + 1) * fgN / fq
+			tk.ChunkBlock, tk.ChunkStride = 0, 0
 			tk.LayerStart, tk.LayerEnd = 0, fgN
-		} else {
-			k, bc := i-fq, n-fq
-			tk.ChunkStart = fgN + k*bgN/bc
-			tk.ChunkEnd = fgN + (k+1)*bgN/bc
-			tk.LayerStart, tk.LayerEnd = fgN, e.T.Len()
+			continue
 		}
+		k := i - fq
+		tk.ChunkStart = fgN + k*bgBlock
+		tk.ChunkEnd = e.T.Len()
+		tk.ChunkBlock, tk.ChunkStride = bgBlock, bc*bgBlock
+		tk.LayerStart, tk.LayerEnd = fgN, e.T.Len()
 	}
 }
 
@@ -279,19 +344,17 @@ func (e *Engine) Step(nowUs uint64) []Paint {
 // choose picks the next pixel for a token: the closest missing pixel in its own
 // chunk, then the globally cheapest known-wrong pixel in its layer.
 func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
-	if tk.ChunkStart < tk.ChunkEnd {
+	it := tk.chunkIter()
+	if tk.HasBrush {
 		bestPos := int32(-1)
 		bestDist := 0
-		for pos := tk.ChunkStart; pos < tk.ChunkEnd; pos++ {
+		for pos, ok := it.next(); ok; pos, ok = it.next() {
 			idx := e.T.Idx[pos]
 			if e.pendingUntil[idx] > nowUs {
 				continue
 			}
 			if !e.needsPixel(pos) {
 				continue
-			}
-			if !tk.HasBrush {
-				return int32(pos), true
 			}
 			d := manhattan(tk.BrushIdx, idx, e.T.W)
 			if bestPos < 0 || d < bestDist {
@@ -300,6 +363,17 @@ func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
 		}
 		if bestPos >= 0 {
 			return bestPos, true
+		}
+	} else {
+		for pos, ok := it.next(); ok; pos, ok = it.next() {
+			idx := e.T.Idx[pos]
+			if e.pendingUntil[idx] > nowUs {
+				continue
+			}
+			if !e.needsPixel(pos) {
+				continue
+			}
+			return int32(pos), true
 		}
 	}
 	bestPos := int32(-1)

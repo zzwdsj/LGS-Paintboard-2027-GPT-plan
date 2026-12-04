@@ -109,6 +109,114 @@ func TestEngineAssignsDisjointChunks(t *testing.T) {
 	}
 }
 
+func chunkSize(tk *Token) int {
+	n := 0
+	it := tk.chunkIter()
+	for _, ok := it.next(); ok; _, ok = it.next() {
+		n++
+	}
+	return n
+}
+
+func TestLayeredTargetBackgroundRadiatesFromForeground(t *testing.T) {
+	const w, h = 11, 11
+	fgCol, bgCol := RGBA(255, 255, 255), RGBA(0, 0, 0)
+	inFG := func(x, y int) bool { return x >= 4 && x <= 6 && y >= 4 && y <= 6 }
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, inFG(x, y) },
+		func(x, y int) (uint32, bool) { return bgCol, !inFG(x, y) },
+	)
+	// Chebyshev distance from the 3x3 logo block.
+	dist := func(idx uint32) int {
+		x, y := int(idx)%w, int(idx)/w
+		dx, dy := 0, 0
+		if x < 4 {
+			dx = 4 - x
+		} else if x > 6 {
+			dx = x - 6
+		}
+		if y < 4 {
+			dy = 4 - y
+		} else if y > 6 {
+			dy = y - 6
+		}
+		if dx > dy {
+			return dx
+		}
+		return dy
+	}
+	if got := dist(tgt.Idx[tgt.PhaseEnd]); got != 1 {
+		t.Fatalf("first background pixel is %d cells away, want the adjacent ring", got)
+	}
+	prev := 1
+	for pos := tgt.PhaseEnd; pos < tgt.Len(); pos++ {
+		d := dist(tgt.Idx[pos])
+		if d < prev {
+			t.Fatalf("background jumps back from %d to %d cells at position %d", prev, d, pos)
+		}
+		prev = d
+	}
+}
+
+func TestBackgroundTokensShareTheInnerRing(t *testing.T) {
+	const w, h = 200, 200
+	fgCol, bgCol := RGBA(255, 255, 255), RGBA(0, 0, 0)
+	inFG := func(x, y int) bool { return x >= 100 && x <= 102 && y >= 100 && y <= 102 }
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, inFG(x, y) },
+		func(x, y int) (uint32, bool) { return bgCol, !inFG(x, y) },
+	)
+	b := NewBoard(w, h)
+	wrong := RGBA(9, 9, 9)
+	for i := uint32(0); i < w*h; i++ {
+		b.applyObs(i, wrong, 100)
+	}
+	// The logo is already correct, so the tokens hand the background over.
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		b.applyObs(tgt.Idx[pos], fgCol, 200)
+	}
+	var toks []*Token
+	for i := 0; i < 6; i++ {
+		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	e.fgTokens = 1
+	e.Repartition()
+	if total := chunkSize(toks[0]); total != tgt.PhaseEnd {
+		t.Fatalf("foreground chunk = %d, want %d", total, tgt.PhaseEnd)
+	}
+
+	paints := e.Step(5000)
+	if len(paints) != len(toks)-1 {
+		t.Fatalf("got %d paints, want one per background token", len(paints))
+	}
+	seen := map[uint32]bool{}
+	for _, p := range paints {
+		if seen[p.Idx] {
+			t.Fatalf("two tokens picked the same pixel %d", p.Idx)
+		}
+		seen[p.Idx] = true
+		if p.Color != bgCol {
+			t.Fatalf("unexpected colour %x", p.Color)
+		}
+		x, y := int(p.Idx)%w, int(p.Idx)/w
+		dx, dy := 0, 0
+		if x < 100 {
+			dx = 100 - x
+		} else if x > 102 {
+			dx = x - 102
+		}
+		if y < 100 {
+			dy = 100 - y
+		} else if y > 102 {
+			dy = y - 102
+		}
+		if d := dx + dy; d > 25 {
+			t.Fatalf("token %d starts %d cells from the logo, want the ring around it", p.Slot, d)
+		}
+	}
+}
+
 func TestLayeredTargetPaintsForegroundFirst(t *testing.T) {
 	const w, h = 4, 4
 	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
@@ -211,9 +319,9 @@ func TestEngineHandsTokensToBackgroundDynamically(t *testing.T) {
 	fgCover, bgCover := 0, 0
 	for _, tk := range toks {
 		if tk.LayerStart == 0 {
-			fgCover += tk.ChunkEnd - tk.ChunkStart
+			fgCover += chunkSize(tk)
 		} else {
-			bgCover += tk.ChunkEnd - tk.ChunkStart
+			bgCover += chunkSize(tk)
 		}
 	}
 	if fgCover != tgt.PhaseEnd || bgCover != tgt.Len()-tgt.PhaseEnd {
