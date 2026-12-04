@@ -550,6 +550,11 @@ func (b *Bot) handle(ev event) {
 			b.eng.Rules = b.rules
 			b.eng.Repartition()
 		}
+		// Size the target before the first paint when possible: reacting later
+		// would throw away progress that is already on the canvas.
+		if b.resizes == 0 && b.eng.PaintsOK == 0 {
+			b.nextResize = time.Now()
+		}
 		b.mu.Unlock()
 		b.maybeRelocate(true)
 		b.log.Printf("rules: %dx%d, cooldown %.3fs + %.3fs/px, sonar r=%d, tps=%d, delay=%dms, strict=%v",
@@ -955,8 +960,14 @@ func (b *Bot) maybeResize() {
 		return // change too small to be worth a rebuild
 	}
 	done, total := b.foregroundProgressLocked()
-	if best > cur && total > 0 && float64(done)/float64(total) >= 0.2 {
-		return // do not throw away visible progress just to enlarge
+	if total > 0 {
+		progress := float64(done) / float64(total)
+		if best > cur && progress >= 0.2 {
+			return // do not throw away visible progress just to enlarge
+		}
+		if progress >= winningRatio {
+			return // nearly finished: a rebuild would waste more than it saves
+		}
 	}
 	offX, offY := b.tgt.OffX, b.tgt.OffY
 	if maxX := b.board.W - int(math.Round(float64(b.tgt.SrcW)*best)); offX > maxX {

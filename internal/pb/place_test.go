@@ -177,12 +177,14 @@ func TestMaybeResizeMovesBothWays(t *testing.T) {
 	cases := []struct {
 		name   string
 		start  float64
+		done   int // foreground pixels already painted
 		want   float64
 		resize bool
 	}{
-		{"grow", 1, 1.84, true},
-		{"shrink", 3, 1.84, true},
-		{"deadband", 1.8, 0, false},
+		{"grow", 1, 0, 1.84, true},
+		{"shrink", 3, 0, 1.84, true},
+		{"deadband", 1.8, 0, 0, false},
+		{"nearly done", 3, 70, 0, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -194,6 +196,9 @@ func TestMaybeResizeMovesBothWays(t *testing.T) {
 			}
 			bot := New(Config{Target: tgt, Scale: c.start, MaxScale: 4, PxPerToken: 85, Rebuild: rebuild})
 			bot.toks = []*Token{{}, {}, {}, {}}
+			for pos := 0; pos < c.done; pos++ {
+				bot.board.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
+			}
 			bot.eng = NewEngine(tgt, bot.board, bot.toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
 			bot.lastToken = time.Now().Add(-time.Hour)
 			bot.nextResize = time.Now().Add(-time.Second)
