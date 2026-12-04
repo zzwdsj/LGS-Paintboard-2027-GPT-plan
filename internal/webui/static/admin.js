@@ -104,6 +104,7 @@ async function loadOverview() {
   } catch (_) { return; }
   $("#overview-server").textContent = d.server || "";
   $("#ov-tokens").innerHTML = `${d.bound} / ${d.tokens}`;
+  $("#ov-all-tokens").textContent = d.all_tokens ?? d.tokens ?? 0;
   $("#ov-keys").textContent = d.access_keys ?? 0;
   $("#ov-ok").textContent = Number(d.paints_ok || 0).toLocaleString("zh-CN");
   $("#ov-reject").textContent = Number(d.paints_reject || 0).toLocaleString("zh-CN");
@@ -191,8 +192,12 @@ async function loadTokens() {
   for (const t of list) {
     const tr = document.createElement("tr");
     const cls = t.status === "bound" ? "ok" : t.status === "invalid" ? "err" : "warn";
+    const source = t.from_key
+      ? '<span class="pill ok">Access Key</span>'
+      : '<span class="pill">手动/申请</span>';
     tr.innerHTML =
       `<td class="mono">${escapeHTML(t.masked)}</td>` +
+      `<td>${source}</td>` +
       `<td><span class="pill ${cls}">${escapeHTML(t.status)}</span></td>` +
       `<td class="mono">${t.entries}</td>` +
       `<td class="mono">${fmtTime(t.added)}</td>` +
@@ -288,6 +293,71 @@ $("#keys-reclaim").addEventListener("click", async () => {
   }
   btn.disabled = false;
 });
+
+/* ---------- test-phase bulk claim ---------- */
+
+let testClaimTimer = null;
+let testClaimWasRunning = false;
+
+function stopTestClaimPolling() {
+  if (testClaimTimer) {
+    clearInterval(testClaimTimer);
+    testClaimTimer = null;
+  }
+}
+
+async function loadTestClaim() {
+  let d;
+  try { d = await api("/admin/api/test-claim"); } catch (_) { return; }
+  const msg = $("#test-claim-msg");
+  const btn = $("#test-claim-btn");
+  if (d.running) {
+    testClaimWasRunning = true;
+    btn.disabled = true;
+    msg.className = "policy-msg";
+    msg.textContent = `申请中 ${d.done}/${d.count}（成功 ${d.ok}，失败 ${d.failed}）… ${d.message || ""}`;
+    if (!testClaimTimer) testClaimTimer = setInterval(loadTestClaim, 2000);
+    return;
+  }
+  btn.disabled = false;
+  stopTestClaimPolling();
+  if (testClaimWasRunning) {
+    testClaimWasRunning = false;
+    msg.className = d.failed > 0 ? "policy-msg err" : "policy-msg";
+    msg.textContent = `已完成：成功 ${d.ok}，失败 ${d.failed}。${d.message || ""}`;
+    loadTokens();
+    loadOverview();
+  } else if (d.message) {
+    msg.textContent = d.message;
+  }
+}
+
+$("#test-claim-btn").addEventListener("click", async () => {
+  const msg = $("#test-claim-msg");
+  const count = Number($("#test-claim-count").value) || 0;
+  const uid = Number($("#test-claim-uid").value) || 0;
+  msg.className = "policy-msg";
+  msg.textContent = "";
+  if (count < 1 || uid < 1) {
+    msg.className = "policy-msg err";
+    msg.textContent = "请填写数量与起始 UID";
+    return;
+  }
+  if (!confirm(`将从 UID ${uid} 起连续申请 ${count} 个 token，确定继续？`)) return;
+  try {
+    const d = await api("/admin/api/test-claim", {
+      method: "POST",
+      body: JSON.stringify({ count, uid }),
+    });
+    msg.textContent = `已开始，共 ${d.count} 个，后台申请中…`;
+    loadTestClaim();
+  } catch (e) {
+    msg.className = "policy-msg err";
+    msg.textContent = e.message;
+  }
+});
+
+$("#test-claim-refresh").addEventListener("click", loadTestClaim);
 
 /* ---------- credential lookup ---------- */
 
@@ -456,6 +526,7 @@ function loadAll() {
   loadPolicy();
   loadTokens();
   loadKeys();
+  loadTestClaim();
 }
 
 checkSession();

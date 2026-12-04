@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>管理后台 · 洛谷冬日画板GPT计划</title>
 <meta name="robots" content="noindex, nofollow">
-<link rel="stylesheet" href="/admin.css?v=2">
+<link rel="stylesheet" href="/admin.css?v=3">
 <link rel="icon" href="/target.png">
 </head>
 <body>
@@ -44,6 +44,7 @@
       </div>
       <dl class="overview">
         <div><dt>Token / 已绑定</dt><dd id="ov-tokens">–</dd></div>
+        <div><dt>全部 Token</dt><dd id="ov-all-tokens">–</dd></div>
         <div><dt>Access Key</dt><dd id="ov-keys">–</dd></div>
         <div><dt>成功落笔</dt><dd id="ov-ok">–</dd></div>
         <div><dt>被拒落笔</dt><dd id="ov-reject">–</dd></div>
@@ -60,9 +61,9 @@
       <p class="hint">修改后立即对当前运行的机器人生效，并写入数据目录，重启后自动恢复。</p>
       <form id="policy-form" class="policy-grid" autocomplete="off">
         <label>
-          <span class="field-label">最大 Token 数</span>
+          <span class="field-label">参与绘制的 Token 数</span>
           <input type="number" id="p-max-tokens" min="0" step="1">
-          <span class="field-unit">0 = 不限制（受服务器槽位上限约束）</span>
+          <span class="field-unit">超出时优先使用 Access Key 换来的 token；0 = 全部使用</span>
         </label>
         <label>
           <span class="field-label">初始缩放 Scale</span>
@@ -118,7 +119,7 @@
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Token</th><th>状态</th><th>日志条数</th><th>添加时间</th><th>操作</th></tr>
+            <tr><th>Token</th><th>来源</th><th>状态</th><th>日志条数</th><th>添加时间</th><th>操作</th></tr>
           </thead>
           <tbody id="token-body"></tbody>
         </table>
@@ -144,6 +145,22 @@
         </table>
       </div>
       <p class="empty hidden" id="key-empty">还没有保存 Access Key。</p>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>测试阶段批量申请</h2>
+        <span class="tools">
+          <button class="link-btn" id="test-claim-refresh">刷新状态</button>
+        </span>
+      </div>
+      <p class="hint">仅在服务器处于测试阶段（access_mode=none）时可用。按“起始 UID + 数量”逐个 UID 申请 token，每个 UID 一个；同一 UID 重复申请会让旧 token 失效，因此这里自动递增 UID。服务器限流约 120 次/分钟，任务会在后台分批进行，可关闭页面稍后回来查看。</p>
+      <div class="add-row">
+        <input type="number" id="test-claim-count" min="1" max="2000" step="1" value="10" placeholder="数量">
+        <input type="number" id="test-claim-uid" min="1" step="1" value="1" placeholder="起始 UID">
+        <button class="primary" id="test-claim-btn">一键申请</button>
+      </div>
+      <p class="policy-msg" id="test-claim-msg"></p>
     </section>
 
     <section class="section">
@@ -199,6 +216,6 @@
   </main>
 </div>
 
-<script src="/admin.js?v=2"></script>
+<script src="/admin.js?v=3"></script>
 </body>
 </html>

@@ -66,8 +66,9 @@ type Config struct {
 	Debug   bool
 	Logger  *log.Logger
 
-	// MaxTokens caps how many tokens may hold a slot (0 = only the server's
-	// MaxSlots limit applies).
+	// MaxTokens caps how many tokens actively paint (0 = only the server's
+	// MaxSlots limit applies). When the cap is hit, tokens obtained through an
+	// access key take priority and the rest stay queued.
 	MaxTokens int
 
 	// OnBind, OnPaint and OnStats are invoked from the bot loop. They must not
@@ -102,7 +103,8 @@ type Bot struct {
 	board *Board
 	rules *Rules
 	eng   *Engine
-	toks  []*Token
+	toks  []*Token // active drawing pool, access-key tokens first
+	pool  []*Token // every registered token, including inactive ones
 
 	mu     sync.Mutex
 	bySlot map[uint16]*Token
@@ -112,7 +114,7 @@ type Bot struct {
 	clocks   []int64 // recent (brush.t - local send time) samples
 	stopAt   time.Time
 
-	limit int // max tokens to register, 0 = unlimited
+	limit int // max tokens actively painting, 0 = unlimited
 
 	tgt        *Target
 	nextMove   time.Time
@@ -221,60 +223,123 @@ func New(cfg Config) *Bot {
 	b.scale = b.cfg.Scale
 	b.lastToken = time.Now()
 	b.nextResize = time.Now().Add(resizeCheckEvery)
+	b.bySlot = make(map[uint16]*Token)
 	for i := range cfg.Tokens {
-		if cfg.MaxTokens > 0 && i >= cfg.MaxTokens {
-			break
-		}
 		uid := uint32(0)
 		if i < len(cfg.UIDs) {
 			uid = cfg.UIDs[i]
 		}
-		b.toks = append(b.toks, &Token{Slot: uint16(i), Secret: cfg.Tokens[i], UID: uid})
+		b.pool = append(b.pool, &Token{Secret: cfg.Tokens[i], UID: uid})
 	}
-	b.bySlot = make(map[uint16]*Token, len(b.toks))
-	for _, tk := range b.toks {
-		b.bySlot[tk.Slot] = tk
-	}
+	b.reselectLocked()
 	if cfg.Timeout > 0 {
 		b.stopAt = time.Now().Add(cfg.Timeout)
 	}
 	return b
 }
 
-// AddToken registers a paint token. It returns the slot and true when the token
-// was new; duplicates and a full server-side slot table return false.
+// AddToken registers a paint token that was submitted manually.
 func (b *Bot) AddToken(secret [16]byte) (uint16, bool) {
+	return b.AddTokenFrom(secret, false)
+}
+
+// AddTokenFrom registers a paint token. Tokens obtained by exchanging an
+// access key take priority when the drawing pool is capped by MaxTokens. It
+// returns the token's slot and true when the token was new; duplicates return
+// false. Tokens beyond the active limit are still remembered so they can join
+// the pool later without a restart.
+func (b *Bot) AddTokenFrom(secret [16]byte, fromKey bool) (uint16, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, tk := range b.toks {
+	for _, tk := range b.pool {
 		if tk.Secret == secret {
+			if fromKey && !tk.FromKey {
+				tk.FromKey = true
+				b.reselectLocked()
+			}
 			return tk.Slot, false
 		}
 	}
-	if b.rules != nil && len(b.toks) >= int(b.rules.MaxSlots) {
-		return 0, false
+	tk := &Token{Secret: secret, FromKey: fromKey}
+	b.pool = append(b.pool, tk)
+	b.reselectLocked()
+	return tk.Slot, true
+}
+
+// reselectLocked rebuilds the active drawing pool. The limit is the smaller of
+// the configured MaxTokens and the server's slot table; access-key tokens are
+// picked first, the rest in submission order. Callers must hold b.mu.
+func (b *Bot) reselectLocked() {
+	if b.bySlot == nil {
+		b.bySlot = make(map[uint16]*Token)
 	}
-	if b.limit > 0 && len(b.toks) >= b.limit {
-		return 0, false
+	capN := b.limit
+	if b.rules != nil && b.rules.MaxSlots > 0 && (capN <= 0 || capN > int(b.rules.MaxSlots)) {
+		capN = int(b.rules.MaxSlots)
 	}
-	used := make(map[uint16]bool, len(b.toks))
-	for _, tk := range b.toks {
-		used[tk.Slot] = true
+	if capN <= 0 || capN > len(b.pool) {
+		capN = len(b.pool)
 	}
-	var slot uint16
-	for used[slot] {
-		slot++
+	desired := make([]*Token, 0, capN)
+	for _, tk := range b.pool {
+		if len(desired) >= capN {
+			break
+		}
+		if tk.FromKey {
+			desired = append(desired, tk)
+		}
 	}
-	tk := &Token{Slot: slot, Secret: secret}
-	b.toks = append(b.toks, tk)
-	b.bySlot[slot] = tk
-	b.lastToken = time.Now()
+	for _, tk := range b.pool {
+		if len(desired) >= capN {
+			break
+		}
+		if !tk.FromKey {
+			desired = append(desired, tk)
+		}
+	}
+	want := make(map[*Token]bool, len(desired))
+	for _, tk := range desired {
+		want[tk] = true
+	}
+	for slot, tk := range b.bySlot {
+		if want[tk] {
+			continue
+		}
+		delete(b.bySlot, slot)
+		tk.Slot = 0
+		tk.Bound = false
+		tk.BindPending = false
+		tk.HasBrush = false
+		tk.Pending = 0
+	}
+	used := make(map[uint16]bool, len(b.bySlot))
+	for slot := range b.bySlot {
+		used[slot] = true
+	}
+	for _, tk := range desired {
+		if b.bySlot[tk.Slot] == tk {
+			continue // already active, keep its binding
+		}
+		var slot uint16
+		for used[slot] {
+			slot++
+		}
+		tk.Slot = slot
+		tk.Bound = false
+		tk.BindPending = false
+		tk.HasBrush = false
+		tk.Pending = 0
+		used[slot] = true
+		b.bySlot[slot] = tk
+	}
+	if len(b.toks) != len(desired) {
+		b.lastToken = time.Now()
+	}
+	b.toks = desired
 	if b.eng != nil {
-		// b.toks may have been reallocated by append, so hand the engine the
-		// current slice instead of calling Repartition on a stale header.
+		// The engine may hold the previous slice header, so hand it the new one.
 		b.eng.SetTokens(b.toks)
 	}
-	return slot, true
 }
 
 // Bound reports how many tokens currently hold a server-side binding.
@@ -333,13 +398,15 @@ func (b *Bot) runOnce(ctx context.Context) error {
 	conn.SetReadLimit(16 << 20)
 
 	// A fresh connection: every binding is gone server-side.
-	for _, tk := range b.toks {
+	b.mu.Lock()
+	for _, tk := range b.pool {
 		tk.Bound = false
 		tk.BindPending = false
 		tk.HasBrush = false
 		tk.Pending = 0
 	}
 	b.recs = b.recs[:0]
+	b.mu.Unlock()
 
 	msgs := make(chan event, 64)
 	readErr := make(chan error, 1)
@@ -468,6 +535,9 @@ func (b *Bot) handle(ev event) {
 		b.mu.Lock()
 		b.rules = ev.rules
 		b.strict = ev.rules.Strict()
+		// The server's slot table is now known; shrink the active pool if it is
+		// smaller than the configured limit.
+		b.reselectLocked()
 		if b.eng == nil {
 			b.eng = NewEngine(b.cfg.Target, b.board, b.toks, b.rules)
 		} else {

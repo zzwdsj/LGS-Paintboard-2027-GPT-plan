@@ -52,7 +52,7 @@ journalctl -u paintboard -f
 | `PB_BG` | `#000000` |
 | `PB_HALO` | `1` |
 | `PB_PX_PER_TOKEN` | `85` |
-| `PB_MAX_TOKENS` | `0` |
+| `PB_MAX_TOKENS` | `0`（0 = 不限制，实际参与绘制的数量；优先使用 Access Key Token） |
 | `PB_ADMIN_PASSWORD` | 由仓库 secret 注入 |
 
 ## 自动部署流程

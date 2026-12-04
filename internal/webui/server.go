@@ -23,13 +23,14 @@ var staticFS embed.FS
 
 // Server exposes the web UI and its JSON API.
 type Server struct {
-	store  *Store
-	bot    *pb.Bot
-	log    *log.Logger
-	lim    *limiter
-	fs     http.Handler
-	server string
-	admin  *adminAuth
+	store   *Store
+	bot     *pb.Bot
+	log     *log.Logger
+	lim     *limiter
+	fs      http.Handler
+	server  string
+	admin   *adminAuth
+	testJob *testClaimJob
 }
 
 // NewServer wires the UI to a running bot. server is the paintboard base URL
@@ -42,13 +43,14 @@ func NewServer(store *Store, bot *pb.Bot, logger *log.Logger, server, adminPassw
 		return nil, err
 	}
 	s := &Server{
-		store:  store,
-		bot:    bot,
-		log:    logger,
-		lim:    newLimiter(),
-		fs:     http.FileServer(http.FS(sub)),
-		server: strings.TrimRight(server, "/"),
-		admin:  newAdminAuth(store.DataDir()),
+		store:   store,
+		bot:     bot,
+		log:     logger,
+		lim:     newLimiter(),
+		fs:      http.FileServer(http.FS(sub)),
+		server:  strings.TrimRight(server, "/"),
+		admin:   newAdminAuth(store.DataDir()),
+		testJob: &testClaimJob{},
 	}
 	if !s.admin.Load() {
 		if adminPassword == "" {
@@ -88,6 +90,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/policy", s.adminGuard(s.handleAdminPolicy))
 	mux.HandleFunc("POST /admin/api/policy", s.adminGuard(s.handleAdminPolicy))
 	mux.HandleFunc("POST /admin/api/reclaim", s.adminGuard(s.handleAdminReclaim))
+	mux.HandleFunc("GET /admin/api/test-claim", s.adminGuard(s.handleAdminTestClaim))
+	mux.HandleFunc("POST /admin/api/test-claim", s.adminGuard(s.handleAdminTestClaim))
 	mux.HandleFunc("GET /admin/api/logs", s.adminGuard(s.handleAdminLogs))
 	mux.HandleFunc("GET /admin/api/lookup", s.adminGuard(s.handleAdminLookup))
 
@@ -155,37 +159,44 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		res.Masked = Masked(secret)
-		results = append(results, s.addToken(secret))
+		results = append(results, s.addToken(secret, false))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
-// addToken registers a parsed paint token with the bot and the store.
-func (s *Server) addToken(secret [16]byte) submitResult {
+// addToken registers a parsed paint token with the bot and the store. fromKey
+// marks tokens obtained by exchanging a Luogu access key, which are preferred
+// when the drawing pool is capped.
+func (s *Server) addToken(secret [16]byte, fromKey bool) submitResult {
 	res := submitResult{Masked: Masked(secret)}
 	if s.store.Exists(secret) {
+		if fromKey {
+			// The same token was stored earlier without provenance; remember
+			// that it now comes from an access key so it gets priority.
+			s.store.AddWithSource(secret, true)
+			s.bot.AddTokenFrom(secret, true)
+		}
 		res.OK = true
 		res.Status = "duplicate"
 		res.Message = "该 token 已提交过"
 		return res
 	}
-	if _, added := s.bot.AddToken(secret); !added {
-		if s.store.Exists(secret) {
-			res.OK = true
-			res.Status = "duplicate"
-			res.Message = "该 token 已提交过"
-		} else {
-			res.Status = "full"
-			res.Message = "画布槽位已满"
-		}
+	if _, added := s.bot.AddTokenFrom(secret, fromKey); !added {
+		res.Status = "duplicate"
+		res.Message = "该 token 已在绘制队列中"
 		return res
 	}
-	st := s.store.Add(secret)
+	st := s.store.AddWithSource(secret, fromKey)
 	res.OK = true
 	res.ID = st.ID
 	res.Status = "queued"
-	res.Message = "已加入绘制队列，稍后自动绑定"
-	s.log.Printf("webui: token %s submitted", st.ID)
+	if s.bot.Active(secret) {
+		res.Message = "已加入绘制队列，稍后自动绑定"
+	} else {
+		res.Status = "stored"
+		res.Message = "已保存；当前参与绘制的 token 已达上限，名额空出后自动启用"
+	}
+	s.log.Printf("webui: token %s submitted (from_key=%v, active=%v)", st.ID, fromKey, s.bot.Active(secret))
 	return res
 }
 
@@ -255,7 +266,7 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		raw := hex.EncodeToString(secret[:])
-		out.submitResult = s.addToken(secret)
+		out.submitResult = s.addToken(secret, true)
 		out.PaintToken = raw
 		s.store.MarkKeyClaimed(key, raw)
 		if stored {
@@ -343,7 +354,7 @@ func (s *Server) reclaimKeys() ([]reclaimResult, error) {
 			continue
 		}
 		rawTok := hex.EncodeToString(secret[:])
-		sub := s.addToken(secret)
+		sub := s.addToken(secret, true)
 		s.store.MarkKeyClaimed(k.Key, rawTok)
 		res.OK = sub.OK
 		res.Message = sub.Message
@@ -457,9 +468,11 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		st = pb.Stats{}
 	}
 	bound, total := s.bot.Bound()
+	poolAll, _ := s.bot.PoolSize()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"running":       true,
 		"tokens":        total,
+		"all_tokens":    poolAll,
 		"bound":         bound,
 		"access_keys":   s.store.KeyCount(),
 		"paints_ok":     st.PaintsOK,

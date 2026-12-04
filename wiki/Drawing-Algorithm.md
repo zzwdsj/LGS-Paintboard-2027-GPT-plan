@@ -86,9 +86,21 @@ Token 完成自己分片后，会在**所属层**内拍卖：
 - 前景完成度 ≥ 60% 时不搬迁，避免丢掉已有的可见成果。
 - `BudgetPixels` / `WidthForBudget` 按 Token 数量和攻击频率估算最合适的尺寸：Token 多就放大，被攻击多就缩小，目标是 92% 的稳定完成度。
 
+## 9. 参与绘制的 Token 选择
+
+已保存的 Token 与「实际参与绘制」的 Token 是两回事：
+
+- 全部 Token 常驻内存（`pool`），包含因名额不足而暂时闲置的；
+- 真正被分片的只有 `toks`（active 池），数量上限由 `-max-tokens`（`PB_MAX_TOKENS`）与服务器的最大槽位数共同决定；
+- 名额不足时，**优先选用通过 Access Key 换来的 Token**，剩余名额再按提交顺序分给手动提交 / 批量申请的 Token；
+- 名额释放（删除 Token、提高上限、服务器槽位变化）时，闲置 Token 会按同样规则自动补位，并重置其绑定状态重新绑定。
+
+这样即便提交了大量 Token，也能用少量名额控制实际并发，把有限名额留给来源最可靠的凭据。
+
 ## 相关代码
 
 - 分层目标与背景环序：[board.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/board.go)
 - 分片、交接、拍卖：[sched.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/sched.go)
+- Token 池与 Key 优先：[client.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/client.go)、[policy.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/policy.go)
 - 读图与描边：[setup.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/setup/setup.go)
 - 尺寸与位置：[sizing.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/sizing.go)、[place.go](https://github.com/zzwdsj/LGS-Paintboard-2027-GPT-plan/blob/main/internal/pb/place.go)

@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -291,8 +292,10 @@ func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	st, _ := s.store.Stats()
 	bound, total := s.bot.Bound()
+	poolAll, _ := s.bot.PoolSize()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"tokens":        total,
+		"all_tokens":    poolAll,
 		"bound":         bound,
 		"access_keys":   s.store.KeyCount(),
 		"paints_ok":     st.PaintsOK,
@@ -345,7 +348,7 @@ func (s *Server) handleAdminTokens(w http.ResponseWriter, r *http.Request) {
 				})
 				continue
 			}
-			results = append(results, s.addToken(secret))
+			results = append(results, s.addToken(secret, false))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"results": results})
 	}
@@ -417,6 +420,180 @@ func (s *Server) handleAdminReclaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": results, "keys": s.store.KeyCount()})
+}
+
+const (
+	// maxTestClaim bounds one batch so a typo cannot run for days.
+	maxTestClaim = 2000
+	// testClaimInterval keeps us under the server's 120 requests/minute per IP
+	// limit while leaving headroom for normal traffic.
+	testClaimInterval = 600 * time.Millisecond
+	// testClaimFailStreak aborts a batch when the server keeps rejecting us.
+	testClaimFailStreak = 10
+)
+
+type testClaimStatus struct {
+	Running  bool   `json:"running"`
+	UID      uint32 `json:"uid"`
+	Count    int    `json:"count"`
+	Done     int    `json:"done"`
+	OK       int    `json:"ok"`
+	Failed   int    `json:"failed"`
+	Message  string `json:"message"`
+	Started  int64  `json:"started"`
+	Finished int64  `json:"finished"`
+}
+
+// testClaimJob tracks one background bulk-claim run.
+type testClaimJob struct {
+	mu       sync.Mutex
+	running  bool
+	uid      uint32
+	count    int
+	done     int
+	ok       int
+	failed   int
+	message  string
+	started  int64
+	finished int64
+}
+
+func (j *testClaimJob) begin(uid uint32, count int) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.running {
+		return false
+	}
+	j.running = true
+	j.uid, j.count = uid, count
+	j.done, j.ok, j.failed = 0, 0, 0
+	j.message = "申请中"
+	j.started = time.Now().UnixMilli()
+	j.finished = 0
+	return true
+}
+
+func (j *testClaimJob) step(ok bool, msg string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.done++
+	if ok {
+		j.ok++
+	} else {
+		j.failed++
+	}
+	j.message = msg
+}
+
+func (j *testClaimJob) finish(msg string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.running = false
+	j.message = msg
+	j.finished = time.Now().UnixMilli()
+}
+
+func (j *testClaimJob) snapshot() testClaimStatus {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return testClaimStatus{
+		Running: j.running, UID: j.uid, Count: j.count, Done: j.done,
+		OK: j.ok, Failed: j.failed, Message: j.message,
+		Started: j.started, Finished: j.finished,
+	}
+}
+
+// handleAdminTestClaim starts or reports a bulk anonymous token claim. It only
+// works while the server is in the test phase (access_mode=none); each request
+// uses its own uid because a repeated claim for the same uid invalidates the
+// previous paint token.
+func (s *Server) handleAdminTestClaim(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.testJob.snapshot())
+	case http.MethodPost:
+		if !s.lim.allow("test-claim:"+clientIP(r), 3) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "操作过于频繁，请稍后再试"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+		var req struct {
+			Count int    `json:"count"`
+			UID   uint32 `json:"uid"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		if req.Count < 1 || req.Count > maxTestClaim {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("数量需在 1..%d 之间", maxTestClaim)})
+			return
+		}
+		if req.UID == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "起始 UID 必须大于 0"})
+			return
+		}
+		if uint64(req.UID)+uint64(req.Count)-1 > uint64(^uint32(0)) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "UID 范围溢出"})
+			return
+		}
+		meta, err := setup.FetchMeta(s.server)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "读取服务器信息失败：" + err.Error()})
+			return
+		}
+		if meta.Issuance.AccessMode != "none" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前服务器不是测试阶段（access_mode=none），请使用 Access Key 申请"})
+			return
+		}
+		if !s.testJob.begin(req.UID, req.Count) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "批量申请任务仍在进行中"})
+			return
+		}
+		s.log.Printf("admin: test-claim started uid=%d count=%d", req.UID, req.Count)
+		go s.runTestClaim(req.UID, req.Count)
+		writeJSON(w, http.StatusAccepted, s.testJob.snapshot())
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+	}
+}
+
+// runTestClaim claims tokens sequentially, one uid per token, and adds each to
+// the drawing pool.
+func (s *Server) runTestClaim(uid uint32, count int) {
+	streak := 0
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			time.Sleep(testClaimInterval)
+		}
+		u := uid + uint32(i)
+		secret, err := setup.ClaimToken(s.server, u)
+		if err != nil {
+			streak++
+			s.testJob.step(false, fmt.Sprintf("UID %d 申请失败：%v", u, err))
+			if streak >= testClaimFailStreak {
+				s.testJob.finish(fmt.Sprintf("连续失败 %d 次，已停止", streak))
+				s.log.Printf("admin: test-claim aborted after %d failures", streak)
+				return
+			}
+			continue
+		}
+		sub := s.addToken(secret, false)
+		if sub.OK && sub.Status != "duplicate" {
+			streak = 0
+			s.testJob.step(true, fmt.Sprintf("UID %d 申请成功", u))
+			continue
+		}
+		streak++
+		s.testJob.step(false, fmt.Sprintf("UID %d：%s", u, sub.Message))
+		if streak >= testClaimFailStreak {
+			s.testJob.finish(fmt.Sprintf("连续失败 %d 次，已停止", streak))
+			s.log.Printf("admin: test-claim aborted after %d failures", streak)
+			return
+		}
+	}
+	s.testJob.finish("批量申请完成")
+	s.log.Printf("admin: test-claim finished uid=%d count=%d", uid, count)
 }
 
 // handleAdminLogs returns the paint log for one token.

@@ -5,7 +5,7 @@ import "time"
 // Policy is the runtime-tunable part of a bot configuration. The admin UI can
 // change it while the bot is running; zero fields mean "keep the current value".
 type Policy struct {
-	MaxTokens    int     `json:"max_tokens"`     // 0 = unlimited
+	MaxTokens    int     `json:"max_tokens"`     // active drawing pool size, 0 = unlimited; access-key tokens are picked first
 	Scale        int     `json:"scale"`          // initial upscale factor
 	MaxScale     int     `json:"max_scale"`      // upper bound for the automatic scale
 	PxPerToken   int     `json:"px_per_token"`   // foreground pixels one token should hold
@@ -43,6 +43,7 @@ func (b *Bot) SetPolicy(p Policy) {
 	defer b.mu.Unlock()
 	if p.MaxTokens >= 0 {
 		b.limit = p.MaxTokens
+		b.reselectLocked()
 	}
 	if p.Scale > 0 {
 		if b.cfg.Scale != p.Scale {
@@ -81,25 +82,43 @@ func (b *Bot) SetPolicy(p Policy) {
 func (b *Bot) RemoveToken(secret [16]byte) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for i, tk := range b.toks {
+	for i, tk := range b.pool {
 		if tk.Secret != secret {
 			continue
 		}
-		b.toks = append(b.toks[:i], b.toks[i+1:]...)
-		delete(b.bySlot, tk.Slot)
-		if b.eng != nil {
-			b.eng.SetTokens(b.toks)
-		}
+		b.pool = append(b.pool[:i], b.pool[i+1:]...)
+		// reselect drops it from bySlot and promotes the next token if the
+		// pool was capped.
+		b.reselectLocked()
 		return true
 	}
 	return false
 }
 
-// HasToken reports whether the token is in the drawing pool.
-func (b *Bot) HasToken(secret [16]byte) bool {
+// Active reports whether the token currently takes part in painting.
+func (b *Bot) Active(secret [16]byte) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, tk := range b.toks {
+		if tk.Secret == secret {
+			return true
+		}
+	}
+	return false
+}
+
+// PoolSize reports how many tokens are registered and how many are active.
+func (b *Bot) PoolSize() (all, active int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.pool), len(b.toks)
+}
+
+// HasToken reports whether the token is registered (active or not).
+func (b *Bot) HasToken(secret [16]byte) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, tk := range b.pool {
 		if tk.Secret == secret {
 			return true
 		}

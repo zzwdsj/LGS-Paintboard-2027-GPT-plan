@@ -47,7 +47,7 @@ func run() error {
 		maxScale = flag.Int("max-scale", setup.EnvInt("PB_MAX_SCALE", 4), "upper bound for the automatic scale")
 		halo     = flag.Int("halo", setup.EnvInt("PB_HALO", 1), "ring width in cells around near-white pattern pixels (0 = none; uses the background colour when set)")
 		public   = flag.Bool("public", setup.EnvBool("PB_PUBLIC", true), "subscribe to the public board stream")
-		maxToks  = flag.Int("max-tokens", setup.EnvInt("PB_MAX_TOKENS", 0), "max tokens to register for painting (0 = unlimited)")
+		maxToks  = flag.Int("max-tokens", setup.EnvInt("PB_MAX_TOKENS", 0), "max tokens actively painting (0 = unlimited; access-key tokens are picked first)")
 		dur      = flag.Duration("duration", setup.EnvDuration("PB_DURATION", 0), "bot run time (0 = forever)")
 		debug    = flag.Bool("debug", setup.EnvBool("PB_DEBUG", false), "log every paint, result, brush and sonar")
 		adminPwd = flag.String("admin-password", setup.Env("PB_ADMIN_PASSWORD", ""), "admin page password (empty = generate one on first start)")
@@ -131,8 +131,8 @@ func run() error {
 		cfg.PxPerToken = *pxToken
 	}
 	bot := pb.New(cfg)
-	for _, t := range store.Persisted() {
-		bot.AddToken(t)
+	for _, t := range store.PersistedTokens() {
+		bot.AddTokenFrom(t.Secret, t.FromKey)
 	}
 	// A policy saved from the admin page wins over the command-line defaults, so
 	// tuning survives a restart.

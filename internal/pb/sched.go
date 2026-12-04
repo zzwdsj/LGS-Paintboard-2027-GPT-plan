@@ -7,6 +7,7 @@ type Token struct {
 	Slot        uint16
 	Secret      [16]byte
 	UID         uint32
+	FromKey     bool // obtained by exchanging a Luogu access key
 	Bound       bool
 	BindPending bool
 	NextBind    uint64 // server time of the next bind retry
@@ -297,9 +298,11 @@ func (e *Engine) ObserveSonar(t *Tick) {
 }
 
 // SetTokens replaces the token list (which may have been reallocated by the
-// bot) and repartitions the target.
+// bot) and repartitions the target. A changed set may keep the same length, so
+// force the quota check instead of relying on the count.
 func (e *Engine) SetTokens(tokens []*Token) {
 	e.Tokens = tokens
+	e.lastN = -1
 	e.refreshQuota()
 }
 

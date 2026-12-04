@@ -146,6 +146,44 @@ func TestStorePersistence(t *testing.T) {
 	}
 }
 
+func TestPersistedTokensPreferAccessKey(t *testing.T) {
+	dir := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	s, err := NewStore(dir, 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manual1, manual2, keyTok := testSecret(1), testSecret(2), testSecret(3)
+	s.Add(manual1)
+	s.Add(manual2)
+	s.AddWithSource(keyTok, true)
+	s.Flush()
+
+	check := func(s *Store) {
+		t.Helper()
+		list := s.PersistedTokens()
+		if len(list) != 3 {
+			t.Fatalf("persisted = %d, want 3", len(list))
+		}
+		if !list[0].FromKey || list[0].Secret != keyTok {
+			t.Fatalf("first persisted = %+v, want access-key token", list[0])
+		}
+		if list[1].FromKey || list[2].FromKey {
+			t.Fatalf("manual tokens marked from key: %+v", list)
+		}
+	}
+	check(s)
+
+	again, err := NewStore(dir, 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(again)
+	if !again.Exists(keyTok) || again.TokenCount() != 3 {
+		t.Fatal("access-key source should survive a reload")
+	}
+}
+
 func TestStoreMasked(t *testing.T) {
 	secret := testSecret(0x00)
 	got := Masked(secret)

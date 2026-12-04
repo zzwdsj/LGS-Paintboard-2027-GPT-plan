@@ -39,12 +39,14 @@ type TokenState struct {
 	Secret  [16]byte
 	Added   time.Time
 	Status  string // queued, bound, invalid
+	FromKey bool   // obtained by exchanging a Luogu access key
 	Entries []Entry
 }
 
 type tokenFile struct {
-	Token string `json:"token"`
-	Added int64  `json:"added"`
+	Token   string `json:"token"`
+	Added   int64  `json:"added"`
+	FromKey bool   `json:"from_key,omitempty"`
 }
 
 // AccessKey is a submitted Luogu access key. It is kept so the paint token can
@@ -103,7 +105,7 @@ func NewStore(dir string, w, h int, logger *log.Logger) (*Store, error) {
 			if err != nil {
 				continue
 			}
-			st := &TokenState{ID: tokenID(secret), Secret: secret, Added: time.UnixMilli(item.Added), Status: "queued"}
+			st := &TokenState{ID: tokenID(secret), Secret: secret, Added: time.UnixMilli(item.Added), Status: "queued", FromKey: item.FromKey}
 			s.loadEntries(st)
 			s.byID[st.ID] = st
 			s.byKey[secret] = st.ID
@@ -122,16 +124,66 @@ func NewStore(dir string, w, h int, logger *log.Logger) (*Store, error) {
 			}
 		}
 	}
+	// Older registries did not record provenance. Recover it from the saved
+	// key->token mappings so access-key tokens keep their priority after an
+	// upgrade.
+	changed := false
+	for _, k := range s.keys {
+		if k.Token == "" {
+			continue
+		}
+		secret, err := parseToken(k.Token)
+		if err != nil {
+			continue
+		}
+		id, ok := s.byKey[secret]
+		if !ok {
+			continue
+		}
+		if st := s.byID[id]; !st.FromKey {
+			st.FromKey = true
+			changed = true
+		}
+	}
+	if changed {
+		s.persistRegistryLocked()
+	}
 	return s, nil
 }
 
-// Persisted returns the tokens that should be re-registered with the bot.
-func (s *Store) Persisted() [][16]byte {
+// PersistedToken is a stored token and whether it came from an access key.
+type PersistedToken struct {
+	Secret  [16]byte
+	FromKey bool
+}
+
+// PersistedTokens returns the tokens that should be re-registered with the
+// bot, access-key tokens first so a limited drawing pool favours them.
+func (s *Store) PersistedTokens() []PersistedToken {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([][16]byte, 0, len(s.order))
+	out := make([]PersistedToken, 0, len(s.order))
 	for _, id := range s.order {
-		out = append(out, s.byID[id].Secret)
+		st := s.byID[id]
+		if st.FromKey {
+			out = append(out, PersistedToken{Secret: st.Secret, FromKey: true})
+		}
+	}
+	for _, id := range s.order {
+		st := s.byID[id]
+		if !st.FromKey {
+			out = append(out, PersistedToken{Secret: st.Secret})
+		}
+	}
+	return out
+}
+
+// Persisted returns the token secrets in re-registration order.
+func (s *Store) Persisted() [][16]byte {
+	list := s.PersistedTokens()
+	out := make([][16]byte, 0, len(list))
+	for _, t := range list {
+		out = append(out, t.Secret)
 	}
 	return out
 }
@@ -195,12 +247,24 @@ func (s *Store) MarkKeyClaimed(key, token string) {
 
 // Add records a submitted token and persists the registry.
 func (s *Store) Add(secret [16]byte) *TokenState {
+	return s.AddWithSource(secret, false)
+}
+
+// AddWithSource records a submitted token and whether it was obtained with an
+// access key. A token first added manually is upgraded when a key later maps to
+// it.
+func (s *Store) AddWithSource(secret [16]byte, fromKey bool) *TokenState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if id, ok := s.byKey[secret]; ok {
-		return s.byID[id]
+		st := s.byID[id]
+		if fromKey && !st.FromKey {
+			st.FromKey = true
+			s.persistRegistryLocked()
+		}
+		return st
 	}
-	st := &TokenState{ID: tokenID(secret), Secret: secret, Added: time.Now(), Status: "queued"}
+	st := &TokenState{ID: tokenID(secret), Secret: secret, Added: time.Now(), Status: "queued", FromKey: fromKey}
 	s.byID[st.ID] = st
 	s.byKey[secret] = st.ID
 	s.order = append(s.order, st.ID)
@@ -386,7 +450,7 @@ func (s *Store) persistRegistryLocked() {
 	list := make([]tokenFile, 0, len(s.order))
 	for _, id := range s.order {
 		st := s.byID[id]
-		list = append(list, tokenFile{Token: hex.EncodeToString(st.Secret[:]), Added: st.Added.UnixMilli()})
+		list = append(list, tokenFile{Token: hex.EncodeToString(st.Secret[:]), Added: st.Added.UnixMilli(), FromKey: st.FromKey})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Added < list[j].Added })
 	b, err := json.MarshalIndent(list, "", "  ")

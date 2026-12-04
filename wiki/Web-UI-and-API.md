@@ -26,7 +26,7 @@
 {"results": [{"masked": "...", "id": "...", "ok": true, "status": "queued", "message": "已加入绘制队列，稍后自动绑定"}]}
 ```
 
-状态：`queued` / `duplicate` / `full` / `invalid`。限流 60 次/分钟/IP。
+状态：`queued` / `stored` / `duplicate` / `full` / `invalid`。`stored` 表示 Token 已保存但当前超出「参与绘制上限」，名额空出后会自动启用。限流 60 次/分钟/IP。
 
 ### `POST /api/claim`
 
@@ -64,6 +64,7 @@
 {
   "running": true,
   "tokens": 110, "bound": 110,
+  "all_tokens": 150,
   "access_keys": 3,
   "paints_ok": 1032430, "paints_reject": 0,
   "version": 205696020,
@@ -78,6 +79,8 @@
 
 | 字段 | 含义 |
 | --- | --- |
+| `tokens` / `bound` | 当前参与绘制的 Token 数 / 其中已绑定的数量 |
+| `all_tokens` | 已保存的全部 Token 数（含超出上限、暂不参与绘制的） |
 | `target_px` | 目标总像素（含背景层） |
 | `fg_done` / `fg_total` | 前景（徽标）完成数 / 总数 |
 | `layer` | 0 = 前景阶段，1 = 背景阶段 |
@@ -109,8 +112,25 @@ curl -b jar.txt https://<站点>/admin/api/tokens
 | `GET` / `DELETE` | `/admin/api/keys?key=…` | 列出 / 删除 Access Key |
 | `GET` / `POST` | `/admin/api/policy` | 读取 / 修改运行策略 |
 | `POST` | `/admin/api/reclaim` | 手动触发重新换取 |
+| `GET` / `POST` | `/admin/api/test-claim` | 查询 / 启动测试阶段批量申请 Token |
 | `GET` | `/admin/api/logs?token=…` | 查询绑定与绘制日志 |
 | `GET` | `/admin/api/lookup?q=…` | 按 token 或 Access Key 反查 |
+
+### 测试阶段批量申请
+
+公测期间官方 `access_mode=none`，仅凭 UID 即可换取 paint token。后台的「测试阶段批量申请」会按起始 UID 递增地申请任意数量（上限 2000）的 Token：
+
+```bash
+curl -b jar.txt -X POST -H 'Content-Type: application/json' \
+  -d '{"uid":1,"count":10}' https://<站点>/admin/api/test-claim
+
+curl -b jar.txt https://<站点>/admin/api/test-claim   # 查询进度
+```
+
+- 同一 UID 重复申请会让旧 Token 失效，因此必须使用不同 UID，接口会自动按 `uid, uid+1, …` 递增。
+- 每次申请间隔 600ms（约 100 次/分钟，低于官方同 IP 120 次/分钟的限制）；连续失败 10 次自动中止。
+- 仅当 `/api/meta` 返回 `access_mode=none` 时可用；任务运行中再次提交返回 409。
+- 申请到的 Token 来源记为「手动/申请」，不占用 Access Key Token 的优先名额。
 
 ## 前端行为
 

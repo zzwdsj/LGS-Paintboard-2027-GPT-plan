@@ -59,7 +59,7 @@ Token 会被持久化到 `data/` 目录，重启后自动恢复，不需要重�
 | `-max-scale` | `PB_MAX_SCALE` | `4` | 自动缩放上限 |
 | `-move` | `PB_MOVE` | `180s` | 自动搬迁检查间隔，`0` 关闭 |
 | `-move-bad` | `PB_MOVE_BAD` | `0.5` | 触发搬迁的覆盖比例 |
-| `-max-tokens` | `PB_MAX_TOKENS` | `0` | 绑定的 Token 上限，0 不限 |
+| `-max-tokens` | `PB_MAX_TOKENS` | `0` | 实际参与绘制的 Token 上限，0 = 全部使用；超出时优先使用 Access Key 换来的 Token |
 | `-admin-password` | `PB_ADMIN_PASSWORD` | 空 | 后台密码，空则首次启动自动生成 |
 
 ## 验证是否在工作
@@ -71,7 +71,7 @@ curl -s https://你的站点/api/stats
 关键字段：
 
 - `running`：进程是否在运行
-- `bound` / `tokens`：已绑定 / 已提交的 Token 数
+- `bound` / `tokens`：当前参与绘制的 / 全部已提交的 Token 数
 - `fg_done` / `fg_total`：前景（徽标）进度
 - `layer`：0 = 画前景，1 = 画背景
 - `paints_ok` / `paints_reject`：成功 / 被拒的笔数

@@ -27,6 +27,7 @@ type TokenSummary struct {
 	Status  string `json:"status"`
 	Added   int64  `json:"added"`
 	Entries int    `json:"entries"`
+	FromKey bool   `json:"from_key"`
 }
 
 // Tokens returns every stored token, oldest first.
@@ -42,6 +43,7 @@ func (s *Store) Tokens() []TokenSummary {
 			Status:  st.Status,
 			Added:   st.Added.UnixMilli(),
 			Entries: len(st.Entries),
+			FromKey: st.FromKey,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Added < out[j].Added })
