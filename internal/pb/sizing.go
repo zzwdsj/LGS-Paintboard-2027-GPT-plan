@@ -26,7 +26,29 @@ const (
 	// minPxPerToken is the smallest chunk worth assigning. Below this a token
 	// spends most of its time travelling and the picture stops converging.
 	minPxPerToken = 6
+
+	// encroachAreaPx is the foreground area at which competition from other
+	// players doubles the cost of holding a pixel. A bigger picture covers more
+	// of the public board and attracts more competitors, so the effective
+	// budget shrinks with the area we occupy (the square of the linear size):
+	// A*(1 + A/encroachAreaPx) = n*pxPerToken instead of A = n*pxPerToken.
+	encroachAreaPx = 10_000
 )
+
+// AffordableArea turns a raw token budget into the foreground area actually
+// worth drawing. The contention term makes the budget equation quadratic in
+// the area, so it has a closed form and sizing never iterates:
+//
+//	A = (E/2) * (sqrt(1 + 4*B/E) - 1),  E = encroachAreaPx
+//
+// which is always below B and covers 1 + A/E of its own cost.
+func AffordableArea(budget float64) float64 {
+	if budget <= 0 {
+		return 0
+	}
+	e := float64(encroachAreaPx)
+	return 0.5 * e * (math.Sqrt(1+4*budget/e) - 1)
+}
 
 func (m SizingModel) target() float64 {
 	if m.Target <= 0 || m.Target >= 1 {

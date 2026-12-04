@@ -169,6 +169,33 @@ func TestPickScaleMatchesTokenCount(t *testing.T) {
 	}
 }
 
+func TestAffordableAreaPenalizesLargePictures(t *testing.T) {
+	check := func(budget, want float64) {
+		t.Helper()
+		got := AffordableArea(budget)
+		if math.Abs(got-want) > 1 {
+			t.Fatalf("AffordableArea(%.0f) = %.0f, want %.0f", budget, got, want)
+		}
+		if fits := got * (1 + got/encroachAreaPx); math.Abs(fits-budget) > budget*1e-9 {
+			t.Fatalf("affordable area %.0f covers %.0f px, want budget %.0f", got, fits, budget)
+		}
+	}
+	// Small pictures barely notice the competition; at the reference area the
+	// cost has already grown by 1.6x; a large pool is compressed to a third.
+	check(1000, 916)
+	check(encroachAreaPx, 6180)
+	check(90000, 25414)
+
+	// 1112 tokens would fill 94k foreground pixels at the raw rate, but the
+	// contention-aware size stays around 1.6x instead of 3.1x.
+	if s := pickScale(9002, 1530, AffordableArea(1112*85), 4); s < 1.3 || s > 2 {
+		t.Fatalf("scale for 1112 tokens = %.2f, want a sub-linear size", s)
+	}
+	if got := AffordableArea(0); got != 0 {
+		t.Fatalf("AffordableArea(0) = %f, want 0", got)
+	}
+}
+
 func TestMaybeResizeMovesBothWays(t *testing.T) {
 	const w, h = 1000, 600
 	mk := func() *Target {
@@ -189,8 +216,8 @@ func TestMaybeResizeMovesBothWays(t *testing.T) {
 		want   float64
 		resize bool
 	}{
-		{"grow", 1, 0, 1.84, true},
-		{"shrink", 3, 0, 1.84, true},
+		{"grow", 1, 0, 1.81, true},
+		{"shrink", 3, 0, 1.81, true},
 		{"deadband", 1.8, 0, 0, false},
 		{"nearly done", 3, 70, 0, false},
 	}

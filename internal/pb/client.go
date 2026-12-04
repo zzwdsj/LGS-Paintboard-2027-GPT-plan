@@ -954,7 +954,9 @@ func (b *Bot) maybeResize() {
 	if halo < 0 {
 		halo = 0
 	}
-	capacity := float64(n) * float64(pxPerToken)
+	// Bigger pictures cover more of the public board, so more players compete
+	// for them; the encroachment-aware area is solved in closed form.
+	capacity := AffordableArea(float64(n) * float64(pxPerToken))
 	maxScale := b.cfg.MaxScale
 	if maxScale < cur {
 		maxScale = cur
