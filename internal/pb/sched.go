@@ -1,6 +1,9 @@
 package pb
 
-import "math"
+import (
+	"math"
+	"sort"
+)
 
 // Token is one paint token bound to a slot.
 type Token struct {
@@ -67,6 +70,18 @@ func (it *chunkIter) next() (int, bool) {
 	return p, true
 }
 
+// A region is a small tile of the logo. The picture is judged tile by tile
+// instead of pixel by pixel: a tile that lost a large share of its pixels drags
+// the whole picture down, while a single missing pixel in a big flat area is
+// barely noticeable. Tiles are weighted by how much of the silhouette they carry
+// (stroke pixels outweigh flat interior), which is what makes the drawing read
+// as the GPT mark at a glance.
+const (
+	regionBadPct  = 20 // a tile counts as damaged when this share is wrong
+	regionBadMin  = 3  // ... and at least this many of its pixels are wrong
+	regionGridMax = 10 // at most this many tiles per axis
+)
+
 // Engine schedules near-optimal paints for a set of tokens.
 //
 // The foreground layer is ordered along a Hilbert curve and cut into one
@@ -77,10 +92,17 @@ func (it *chunkIter) next() (int, bool) {
 // token joins an auction that repairs known-wrong pixels inside its own layer,
 // choosing the cheapest one (base cooldown + distance) first.
 //
+// The foreground is additionally split into weighted tiles. Instead of counting
+// pixels only, the scheduler scores the picture as "how much does it still look
+// like the logo": the pixel completeness minus the weight share of tiles whose
+// pixels were taken over beyond a threshold. Repairs go to the heaviest damaged
+// tile first, so outline and stroke damage is restored before scattered holes in
+// flat areas.
+//
 // A layered target is painted with a moving split: the logo owns every token
 // until most of it is covered, then tokens hand over to the background one by
 // one while a small crew keeps repairing the logo. The split is recomputed from
-// the real progress, so an overwritten logo pulls tokens back automatically.
+// the visual score, so an overwritten logo pulls tokens back automatically.
 type Engine struct {
 	T      *Target
 	B      *Board
@@ -93,6 +115,15 @@ type Engine struct {
 	lastN        int
 	PaintsOK     uint64
 	PaintsReject uint64
+
+	regStart []int   // offset of every tile inside regPos
+	regN     []int   // foreground pixels per tile
+	regW     []int   // visual weight per tile
+	regBad   []int   // wrong pixels per tile, refreshed by refreshDamage
+	regPos   []int32 // foreground positions grouped by tile
+	regOrder []int   // tile indices, heaviest first
+	posReg   []int16 // foreground position -> tile index
+	damaged  []bool  // tile lost enough pixels to hurt the picture
 }
 
 // NewEngine assigns equal chunks to the tokens.
@@ -102,8 +133,163 @@ func NewEngine(t *Target, b *Board, tokens []*Token, rules *Rules) *Engine {
 	e.attempted = make([]bool, len(t.Idx))
 	e.fgTokens = len(tokens)
 	e.lastN = len(tokens)
+	e.buildRegions()
 	e.Repartition()
 	return e
+}
+
+// buildRegions splits the foreground bounding box into tiles and records each
+// tile's pixel count and visual weight. Weight is not a per-pixel multiplier: it
+// ranks whole tiles by how much structure they hold, so a stroke-dense tile
+// outranks a flat one of the same size.
+func (e *Engine) buildRegions() {
+	e.regStart, e.regN, e.regW, e.regBad = nil, nil, nil, nil
+	e.regPos, e.regOrder, e.posReg, e.damaged = nil, nil, nil, nil
+	fgN := e.T.ForegroundCount()
+	if fgN == 0 {
+		return
+	}
+	x0, y0, x1, y1, ok := e.T.ForegroundBounds()
+	if !ok {
+		return
+	}
+	span := maxInt(x1-x0, y1-y0)
+	tile := (span + regionGridMax - 1) / regionGridMax
+	if tile < 4 {
+		tile = 4
+	}
+	cols := (x1 - x0 + tile - 1) / tile
+	rows := (y1 - y0 + tile - 1) / tile
+	if cols < 1 {
+		cols = 1
+	}
+	if rows < 1 {
+		rows = 1
+	}
+	e.regN = make([]int, cols*rows)
+	e.regW = make([]int, cols*rows)
+	e.posReg = make([]int16, fgN)
+	for pos := 0; pos < fgN; pos++ {
+		idx := e.T.Idx[pos]
+		x, y := int(idx)%e.T.W, int(idx)/e.T.W
+		r := ((y - y0) / tile) * cols
+		c := (x - x0) / tile
+		if c >= cols {
+			c = cols - 1
+		}
+		if r >= len(e.regN) {
+			r = len(e.regN) - cols
+		}
+		e.posReg[pos] = int16(r + c)
+		e.regN[r+c]++
+		e.regW[r+c]++
+		if e.isStrokeEdge(pos, fgN) {
+			e.regW[r+c] += 2
+		}
+	}
+	e.regStart = make([]int, len(e.regN))
+	total := 0
+	for r, n := range e.regN {
+		e.regStart[r] = total
+		total += n
+	}
+	e.regPos = make([]int32, total)
+	fill := make([]int, len(e.regN))
+	for pos := 0; pos < fgN; pos++ {
+		r := int(e.posReg[pos])
+		e.regPos[e.regStart[r]+fill[r]] = int32(pos)
+		fill[r]++
+	}
+	e.regBad = make([]int, len(e.regN))
+	e.damaged = make([]bool, len(e.regN))
+	e.regOrder = make([]int, len(e.regN))
+	for r := range e.regOrder {
+		e.regOrder[r] = r
+	}
+	sort.SliceStable(e.regOrder, func(i, j int) bool {
+		a, b := e.regOrder[i], e.regOrder[j]
+		if e.regW[a] != e.regW[b] {
+			return e.regW[a] > e.regW[b]
+		}
+		return e.regN[a] > e.regN[b]
+	})
+}
+
+// isStrokeEdge reports whether a foreground pixel sits on the silhouette or on a
+// colour boundary. Those pixels carry the shape; the flat inside of a stroke
+// carries almost nothing.
+func (e *Engine) isStrokeEdge(pos, fgN int) bool {
+	t := e.T
+	idx := t.Idx[pos]
+	x, y := int(idx)%t.W, int(idx)/t.W
+	want := t.Colors[pos]
+	for _, d := range [4][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
+		nx, ny := x+d[0], y+d[1]
+		if nx < 0 || ny < 0 || nx >= t.W || ny >= t.H {
+			return true
+		}
+		np := int(t.Pos[ny*t.W+nx])
+		if np < 0 || np >= fgN || t.Colors[np] != want {
+			return true
+		}
+	}
+	return false
+}
+
+// regionDamaged reports whether a tile lost enough pixels to be noticed.
+func regionDamaged(n, bad int) bool {
+	return bad >= regionBadMin && bad*100 >= n*regionBadPct
+}
+
+// refreshDamage recounts the wrong pixels of every tile and flags the damaged
+// ones. It runs once per Step, before any token picks a pixel.
+func (e *Engine) refreshDamage() {
+	for r, n := range e.regN {
+		bad := 0
+		for _, p := range e.regPos[e.regStart[r] : e.regStart[r]+n] {
+			if e.needsPixel(int(p)) {
+				bad++
+			}
+		}
+		e.regBad[r] = bad
+		e.damaged[r] = regionDamaged(n, bad)
+	}
+}
+
+// VisualScore estimates how much the board still looks like the target: the
+// pixel completeness minus the weight share of damaged tiles. It is 1 when the
+// logo is intact and drops faster when tiles that carry the silhouette are
+// overrun.
+func (e *Engine) VisualScore() float64 {
+	totalPx, totalW := 0, 0
+	for r, n := range e.regN {
+		totalPx += n
+		totalW += e.regW[r]
+	}
+	if totalPx == 0 || totalW == 0 {
+		return 1
+	}
+	done, damagedW := 0, 0
+	for r, n := range e.regN {
+		bad := 0
+		for _, p := range e.regPos[e.regStart[r] : e.regStart[r]+n] {
+			if e.needsPixel(int(p)) {
+				bad++
+			}
+		}
+		done += n - bad
+		if regionDamaged(n, bad) {
+			damagedW += e.regW[r]
+		}
+	}
+	score := float64(done)/float64(totalPx) - float64(damagedW)/float64(totalW)
+	if score < 0 {
+		score = 0
+	}
+	if score > 1 {
+		score = 1
+	}
+	return score
 }
 
 // layered reports whether the target has a distinct background layer.
