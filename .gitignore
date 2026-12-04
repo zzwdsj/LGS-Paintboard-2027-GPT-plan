@@ -1,0 +1,4 @@
+.uploads/
+data/
+paintboard-server
+*.pem
