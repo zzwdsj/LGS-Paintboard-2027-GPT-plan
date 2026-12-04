@@ -102,10 +102,6 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请填写 token"})
 		return
 	}
-	if len(raw) > 20 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "一次最多提交 20 个 token"})
-		return
-	}
 
 	results := make([]submitResult, 0, len(raw))
 	for _, item := range raw {
@@ -134,11 +130,6 @@ func (s *Server) addToken(secret [16]byte) submitResult {
 		res.OK = true
 		res.Status = "duplicate"
 		res.Message = "该 token 已提交过"
-		return res
-	}
-	if s.store.Full() {
-		res.Status = "full"
-		res.Message = "提交名额已满"
 		return res
 	}
 	if _, added := s.bot.AddToken(secret); !added {
@@ -173,7 +164,7 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "请求过于频繁，请稍后再试"})
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req claimRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
@@ -188,17 +179,32 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Persist the access key first: even when the upstream refuses to issue a
+	// token right now (the event has not started, or the key needs a retry),
+	// the key is kept so it can be re-used to claim a token later.
+	stored := s.store.AddKey(req.AccessKey, req.UID)
+
 	secret, err := setup.ClaimTokenWithKey(s.server, req.UID, req.AccessKey)
 	if err != nil {
 		s.log.Printf("webui: claim uid=%d failed: %v", req.UID, err)
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "申请 token 失败：" + err.Error()})
+		res := submitResult{
+			Masked:  setup.MaskToken(req.AccessKey),
+			OK:      true,
+			Status:  "stored",
+			Message: "Access Key 已保存，但申请 token 失败：" + err.Error(),
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"result": res, "stored": stored})
 		return
 	}
 	raw := hex.EncodeToString(secret[:])
 	res := s.addToken(secret)
+	if stored {
+		res.Message += "；Access Key 已单独保存"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result":      res,
 		"paint_token": raw,
+		"stored":      stored,
 	})
 }
 
@@ -224,6 +230,7 @@ func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 		resp["stats"] = map[string]any{
 			"tokens":        total,
 			"bound":         bound,
+			"access_keys":   s.store.KeyCount(),
 			"paints_ok":     st.PaintsOK,
 			"paints_reject": st.PaintsReject,
 			"version":       st.Version,
@@ -243,6 +250,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"running":       true,
 		"tokens":        total,
 		"bound":         bound,
+		"access_keys":   s.store.KeyCount(),
 		"paints_ok":     st.PaintsOK,
 		"paints_reject": st.PaintsReject,
 		"version":       st.Version,

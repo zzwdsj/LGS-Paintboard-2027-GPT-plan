@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,8 +18,6 @@ import (
 const (
 	// entryCap bounds how many records are kept per token (and on disk).
 	entryCap = 400
-	// tokenCap bounds how many submitted tokens are tracked.
-	tokenCap = 256
 )
 
 // Entry is one bind or paint record for a token.
@@ -48,8 +47,16 @@ type tokenFile struct {
 	Added int64  `json:"added"`
 }
 
-// Store keeps submitted tokens and their recent paint logs, persisting both to
-// a data directory. It is safe for concurrent use.
+// AccessKey is a submitted Luogu access key. It is kept so the paint token can
+// be re-claimed when the official event starts enforcing access keys.
+type AccessKey struct {
+	Key   string `json:"key"`
+	UID   uint32 `json:"uid"`
+	Added int64  `json:"added"`
+}
+
+// Store keeps submitted tokens, access keys and their recent paint logs,
+// persisting them to a data directory. It is safe for concurrent use.
 type Store struct {
 	mu       sync.Mutex
 	dir      string
@@ -57,6 +64,8 @@ type Store struct {
 	byID     map[string]*TokenState
 	byKey    map[[16]byte]string
 	order    []string
+	keys     []AccessKey
+	keySeen  map[string]bool
 	dirty    map[string]bool
 	w, h     int
 	stats    pb.Stats
@@ -66,13 +75,14 @@ type Store struct {
 // NewStore loads previously submitted tokens and their logs from dir.
 func NewStore(dir string, w, h int, logger *log.Logger) (*Store, error) {
 	s := &Store{
-		dir:   dir,
-		log:   logger,
-		byID:  make(map[string]*TokenState),
-		byKey: make(map[[16]byte]string),
-		dirty: make(map[string]bool),
-		w:     w,
-		h:     h,
+		dir:     dir,
+		log:     logger,
+		byID:    make(map[string]*TokenState),
+		byKey:   make(map[[16]byte]string),
+		keySeen: make(map[string]bool),
+		dirty:   make(map[string]bool),
+		w:       w,
+		h:       h,
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "logs"), 0o700); err != nil {
 		return nil, err
@@ -98,6 +108,18 @@ func NewStore(dir string, w, h int, logger *log.Logger) (*Store, error) {
 			s.order = append(s.order, st.ID)
 		}
 	}
+	if data, err := os.ReadFile(s.keysPath()); err == nil && len(data) > 0 {
+		var list []AccessKey
+		if err := json.Unmarshal(data, &list); err == nil {
+			for _, k := range list {
+				if k.Key == "" || s.keySeen[k.Key] {
+					continue
+				}
+				s.keySeen[k.Key] = true
+				s.keys = append(s.keys, k)
+			}
+		}
+	}
 	return s, nil
 }
 
@@ -120,11 +142,29 @@ func (s *Store) Exists(secret [16]byte) bool {
 	return ok
 }
 
-// Full reports whether the store reached its token cap.
-func (s *Store) Full() bool {
+// AddKey records a submitted access key and persists the registry. It returns
+// false when the same key was submitted before.
+func (s *Store) AddKey(key string, uid uint32) bool {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.order) >= tokenCap
+	if s.keySeen[key] {
+		return false
+	}
+	s.keySeen[key] = true
+	s.keys = append(s.keys, AccessKey{Key: key, UID: uid, Added: time.Now().UnixMilli()})
+	s.persistKeysLocked()
+	return true
+}
+
+// KeyCount reports how many distinct access keys were submitted.
+func (s *Store) KeyCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.keys)
 }
 
 // Add records a submitted token and persists the registry.
@@ -338,7 +378,24 @@ func (s *Store) persistRegistryLocked() {
 	}
 }
 
+func (s *Store) persistKeysLocked() {
+	b, err := json.MarshalIndent(s.keys, "", "  ")
+	if err != nil {
+		return
+	}
+	path := s.keysPath()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		s.log.Printf("webui: save access keys: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		s.log.Printf("webui: rename access keys: %v", err)
+	}
+}
+
 func (s *Store) tokensPath() string { return filepath.Join(s.dir, "tokens.json") }
+func (s *Store) keysPath() string   { return filepath.Join(s.dir, "access_keys.json") }
 func (s *Store) logsPath(id string) string {
 	return filepath.Join(s.dir, "logs", id+".json")
 }

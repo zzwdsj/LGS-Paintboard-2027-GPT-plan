@@ -48,6 +48,7 @@ async function loadStats() {
     if (!r.ok) return;
     const s = await r.json();
     $("#stat-bound").textContent = `${s.bound}/${s.tokens}`;
+    $("#stat-keys").textContent = (s.access_keys || 0).toLocaleString("zh-CN");
     $("#stat-ok").textContent = s.paints_ok.toLocaleString("zh-CN");
     $("#stat-version").textContent = s.version ? s.version.toLocaleString("zh-CN") : "–";
     $("#stat-target").textContent = (s.target_px || 0).toLocaleString("zh-CN");
@@ -111,7 +112,11 @@ async function submitCredentials() {
       if (!r.ok) {
         results.set(key, { masked: "", ok: false, message: data.error || "申请失败" });
       } else {
-        results.set(key, data.result || { masked: "", ok: false, message: "申请失败" });
+        const res = data.result || { masked: "", ok: false, message: "申请失败" };
+        if (data.stored && res.message && !res.message.includes("单独保存")) {
+          res.message += "；Access Key 已单独保存";
+        }
+        results.set(key, res);
         if (data.paint_token) {
           $("#log-token").value = data.paint_token;
         }
@@ -132,7 +137,7 @@ function showResults(results, ul = $("#claim-results")) {
   ul.innerHTML = "";
   for (const res of results) {
     const li = document.createElement("li");
-    const cls = res.ok ? (res.status === "duplicate" ? "warn" : "ok") : "err";
+    const cls = res.ok ? (res.status === "queued" ? "ok" : "warn") : "err";
     li.innerHTML = `<span class="dot ${cls}"></span>` +
       `<span class="mono">${escapeHTML(res.masked || "—")}</span>` +
       `<span>${escapeHTML(res.message || "")}</span>`;

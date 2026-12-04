@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>洛谷冬日画板GPT计划</title>
-<link rel="stylesheet" href="/style.css?v=4">
+<link rel="stylesheet" href="/style.css?v=5">
 <link rel="icon" href="/target.png">
 </head>
 <body>
@@ -27,6 +27,7 @@
       <p>直接粘贴 paint token 或 Access Key，页面会自动识别类型。token 立即入队；Access Key 会先向服务器申请 token，再加入绘制队列。</p>
       <dl class="stats">
         <div><dt>已绑定</dt><dd id="stat-bound">–</dd></div>
+        <div><dt>Access Key</dt><dd id="stat-keys">–</dd></div>
         <div><dt>成功落笔</dt><dd id="stat-ok">–</dd></div>
         <div><dt>画面版本</dt><dd id="stat-version">–</dd></div>
         <div><dt>目标像素</dt><dd id="stat-target">–</dd></div>
@@ -43,7 +44,7 @@
       <h2>提交凭证</h2>
       <span class="badge">自动识别</span>
     </div>
-    <p class="hint">粘贴 paint token（32 位十六进制）或 <a href="https://pbk.ikale.io" target="_blank" rel="noreferrer">Access Key</a>，多个用逗号或换行分隔。Access Key 需配合洛谷 UID 使用。</p>
+    <p class="hint">粘贴 paint token（32 位十六进制）或 <a href="https://pbk.ikale.io" target="_blank" rel="noreferrer">Access Key</a>，多个用逗号或换行分隔。Access Key 会单独保存，正式开始时可用它重新申请 token。</p>
 
     <label class="field-label" for="credential-input">Token / Access Key</label>
     <textarea id="credential-input" spellcheck="false" placeholder="粘贴 paint token 或 Access Key…"></textarea>
@@ -94,6 +95,6 @@
   </div>
 </footer>
 
-<script src="/app.js?v=4"></script>
+<script src="/app.js?v=5"></script>
 </body>
 </html>

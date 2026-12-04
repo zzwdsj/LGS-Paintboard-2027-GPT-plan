@@ -277,6 +277,9 @@ func TestClaimWithAccessKey(t *testing.T) {
 	if !store.Exists(mustParse(t, spoken)) {
 		t.Fatal("claimed token should be stored")
 	}
+	if store.KeyCount() != 1 {
+		t.Fatalf("access keys = %d, want 1", store.KeyCount())
+	}
 	if _, total := bot.Bound(); total != 1 {
 		t.Fatalf("bot tokens = %d, want 1", total)
 	}
@@ -288,9 +291,13 @@ func TestClaimWithAccessKey(t *testing.T) {
 	if w := do(t, h, "POST", "/api/claim", `{"access_key":"good-key"}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("missing uid = %d", w.Code)
 	}
-	// An upstream rejection is reported as a bad gateway.
-	if w := do(t, h, "POST", "/api/claim", `{"uid":2,"access_key":"bad"}`); w.Code != http.StatusBadGateway {
-		t.Fatalf("bad key = %d", w.Code)
+	// An upstream rejection still keeps the key for a later re-claim.
+	w = do(t, h, "POST", "/api/claim", `{"uid":2,"access_key":"bad"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("bad key = %d body=%s", w.Code, w.Body.String())
+	}
+	if store.KeyCount() != 2 {
+		t.Fatalf("access keys = %d, want 2", store.KeyCount())
 	}
 }
 
