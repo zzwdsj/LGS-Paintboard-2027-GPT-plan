@@ -130,6 +130,7 @@ type Engine struct {
 	attempted    []bool // foreground pixels we actually painted successfully
 	fgTokens     int    // tokens currently assigned to the foreground layer
 	lastN        int
+	rolePool     []*Token // nil uses the existing full-pool policy
 	PaintsOK     uint64
 	PaintsReject uint64
 
@@ -156,6 +157,7 @@ type Engine struct {
 	// Work regions are the areas a token owns. workPos holds their pixels and
 	// posWork maps a foreground position back to its region. workAdj is the
 	// region adjacency graph used to pull help from nearby areas.
+	workQuota int // regional count used to build the current layout
 	workStart []int
 	workN     []int
 	workPos   []int32
@@ -180,6 +182,10 @@ type Engine struct {
 	dutyBad   []float64 // decayed nanoseconds spent showing another colour
 	dutyMatch []bool    // last sampled state
 	dutyAt    []int64   // last sample time
+
+	surveyLoanAt  uint64 // last successful dispatch of a spare survey brush
+	surveyMature  bool   // most of the background has been built for this target
+	surveyCheckAt uint64 // next time to check that first-build milestone
 }
 
 // The contest signal is a duty cycle, not a count: a pixel is judged lost when
@@ -219,8 +225,9 @@ func NewEngine(t *Target, b *Board, tokens []*Token, rules *Rules) *Engine {
 	e.dutyBad = make([]float64, len(t.Idx))
 	e.dutyMatch = make([]bool, len(t.Idx))
 	e.dutyAt = make([]int64, len(t.Idx))
-	e.fgTokens = len(tokens)
-	e.lastN = len(tokens)
+	e.updateRolePool()
+	e.fgTokens = len(e.roleTokens())
+	e.lastN = e.fgTokens
 	e.buildRegions()
 	e.Repartition()
 	return e
@@ -513,7 +520,10 @@ func regionDamaged(n, bad int) bool {
 // painted are incompleteness rather than damage, so the first sweep keeps its
 // compact Hilbert order instead of everyone rushing to one tile.
 func (e *Engine) refreshDamage() {
-	now := time.Now().UnixNano()
+	e.refreshDamageAt(time.Now().UnixNano())
+}
+
+func (e *Engine) refreshDamageAt(now int64) {
 	e.sampleDuty(now)
 	totalPx, totalW := 0, 0
 	for r, n := range e.regN {
@@ -916,7 +926,8 @@ func (e *Engine) captionCrewSize(n int) int {
 // the logo, the rest on the background. A few of the foreground tokens are
 // reserved for the caption line when the target has one.
 func (e *Engine) Repartition() {
-	n := len(e.Tokens)
+	pool := e.roleTokens()
+	n := len(pool)
 	if n == 0 {
 		return
 	}
@@ -931,7 +942,7 @@ func (e *Engine) Repartition() {
 	if !e.layered() {
 		e.fgTokens = n
 		conv := n - crew
-		for i, tk := range e.Tokens {
+		for i, tk := range pool {
 			if i < crew {
 				tk.CaptionCrew = true
 				// Crew tokens split the caption list, which follows the same
@@ -994,9 +1005,12 @@ func (e *Engine) Repartition() {
 		workN = 1
 		scouts = conv - 1
 	}
-	e.layoutWork(workN)
+	// A roster-only change does not erase evidence about the same regions.
+	if workN != e.workQuota || !e.lowTokenPool() {
+		e.layoutWork(workN)
+	}
 	regions := len(e.workN)
-	for i, tk := range e.Tokens {
+	for i, tk := range pool {
 		if i < crew {
 			tk.CaptionCrew = true
 			tk.ChunkStart = i * len(e.capList) / crew
@@ -1056,6 +1070,7 @@ func (e *Engine) scoutCrewSize(n int) int {
 // by the six lines. Every region is a contiguous run of one line's Hilbert
 // order, so a token stays on a single stroke and in a small area.
 func (e *Engine) layoutWork(conv int) {
+	e.workQuota = conv
 	e.workStart, e.workN, e.workPos, e.posWork = nil, nil, nil, nil
 	e.workLine, e.workAdj, e.workFast, e.workLost = nil, nil, nil, nil
 	e.workLoseSince, e.workLoseAt = nil, nil
@@ -1218,14 +1233,17 @@ func (e *Engine) buildWorkAdjacency(fgN int) {
 // foreground layer.
 func (e *Engine) SetTarget(t *Target) {
 	e.T = t
+	e.surveyMature, e.surveyCheckAt, e.surveyLoanAt = false, 0, 0
+	e.workQuota = -1
 	e.pendingUntil = make([]uint64, t.W*t.H)
 	e.attempted = make([]bool, len(t.Idx))
 	e.dutyGood = make([]float64, len(t.Idx))
 	e.dutyBad = make([]float64, len(t.Idx))
 	e.dutyMatch = make([]bool, len(t.Idx))
 	e.dutyAt = make([]int64, len(t.Idx))
-	e.fgTokens = len(e.Tokens)
-	e.lastN = len(e.Tokens)
+	e.updateRolePool()
+	e.fgTokens = len(e.roleTokens())
+	e.lastN = e.fgTokens
 	e.buildRegions()
 	e.Repartition()
 }
@@ -1237,7 +1255,7 @@ func (e *Engine) Phase() int {
 		return 0
 	}
 	e.refreshQuota()
-	if e.fgTokens < len(e.Tokens) {
+	if e.fgTokens < len(e.roleTokens()) {
 		return 1
 	}
 	return 0
@@ -1263,7 +1281,7 @@ func (e *Engine) ForegroundProgress() (done, total int) {
 // complete. A small crew always stays behind to repair overwrites.
 func (e *Engine) desiredFGTokens() int {
 	p := e.score
-	n := len(e.Tokens)
+	n := len(e.roleTokens())
 	if n == 0 || !e.layered() {
 		return n
 	}
@@ -1293,16 +1311,22 @@ func (e *Engine) desiredFGTokens() int {
 // visual score (and the per-tile damage it produces) is refreshed first, so the
 // handoff and the repair order both see the current picture.
 func (e *Engine) refreshQuota() {
-	e.refreshDamage()
+	e.refreshQuotaAt(time.Now().UnixNano())
+}
+
+func (e *Engine) refreshQuotaAt(now int64) {
+	rolesChanged := e.updateRolePool()
+	e.refreshDamageAt(now)
+	n := len(e.roleTokens())
 	q := e.desiredFGTokens()
-	if crew := e.captionCrewSize(len(e.Tokens)); crew > 0 && q < len(e.Tokens) && q <= crew {
+	if crew := e.captionCrewSize(n); crew > 0 && q < n && q <= crew {
 		q = crew + 1 // never starve the figure for the caption
 	}
-	if q == e.fgTokens && len(e.Tokens) == e.lastN {
+	if !rolesChanged && q == e.fgTokens && n == e.lastN {
 		return
 	}
 	e.fgTokens = q
-	e.lastN = len(e.Tokens)
+	e.lastN = n
 	e.Repartition()
 }
 
@@ -1359,7 +1383,13 @@ func (e *Engine) SetTokens(tokens []*Token) {
 
 // Step returns the paints that should be sent right now (server time nowUs).
 func (e *Engine) Step(nowUs uint64) []Paint {
-	e.refreshQuota()
+	return e.stepAt(nowUs, time.Now().UnixNano())
+}
+
+func (e *Engine) stepAt(nowUs uint64, observedAt int64) []Paint {
+	e.refreshQuotaAt(observedAt)
+	lowPool := e.lowTokenPool()
+	shortAssist := lowPool && e.surveyMature && e.Rules.PublicDelayMs > 0 && e.Rules.PublicDelayMs <= 60_000 && e.score < 1
 	var out []Paint
 	for _, tk := range e.Tokens {
 		if !tk.Bound || tk.Pending > 0 {
@@ -1374,6 +1404,23 @@ func (e *Engine) Step(nowUs uint64) []Paint {
 			continue
 		}
 		pos, ok := e.choose(tk, nowUs)
+		if !ok && lowPool && tk.Scout {
+			pos, ok = e.chooseSurvey(tk, nowUs)
+		}
+		if !ok && shortAssist && tk.HasBrush && tk.LayerStart >= e.T.ForegroundCount() {
+			pos, ok = e.readyVisibleForeground(tk, nowUs)
+		}
+		// Let an otherwise idle, positioned background brush take a bounded
+		// share of fog-of-war surveys. Its role stays assigned to the
+		// background, and regular missing background pixels come first.
+		if !ok && lowPool && e.surveyMature && e.Rules.PublicDelayMs >= 300_000 && e.scoutCrewSize(len(e.roleTokens())) <= 3 &&
+			tk.HasBrush && tk.LayerStart >= e.T.ForegroundCount() &&
+			(e.surveyLoanAt == 0 || nowUs >= e.surveyLoanAt && nowUs-e.surveyLoanAt >= 9_000_000) {
+			pos, ok = e.chooseSurvey(tk, nowUs)
+			if ok {
+				e.surveyLoanAt = nowUs
+			}
+		}
 		if !ok {
 			continue
 		}
@@ -1385,7 +1432,15 @@ func (e *Engine) Step(nowUs uint64) []Paint {
 				ready = tk.NotBefore
 			}
 			if nowUs < ready {
-				continue
+				if lowPool && !tk.CaptionCrew && !tk.Scout && ready-nowUs >= 2*e.Rules.KUs {
+					pos, ok = e.readyNearby(tk, nowUs)
+				} else {
+					ok = false
+				}
+				if !ok {
+					continue
+				}
+				idx = e.T.Idx[pos]
 			}
 		}
 		out = append(out, Paint{Slot: tk.Slot, Idx: idx, Color: e.T.Colors[pos]})
@@ -1393,6 +1448,148 @@ func (e *Engine) Step(nowUs uint64) []Paint {
 		e.pendingUntil[idx] = nowUs + e.Rules.C0Us
 	}
 	return out
+}
+
+// roleTokens returns the eligible painting roster for partitioning. Pending
+// binds still live in Tokens so the client can recover them normally.
+func (e *Engine) roleTokens() []*Token {
+	if e.rolePool != nil {
+		return e.rolePool
+	}
+	return e.Tokens
+}
+
+// updateRolePool keeps scarce roles from being assigned to disconnected slots.
+// Even a same-size replacement must repartition; check roster identity as well
+// as count. The usual all-bound and out-of-range schedules are unchanged.
+func (e *Engine) updateRolePool() bool {
+	if !e.layered() || len(e.Tokens) < 50 {
+		changed := e.rolePool != nil
+		e.rolePool = nil
+		return changed
+	}
+	n := 0
+	same := e.rolePool != nil
+	for _, tk := range e.Tokens {
+		if !tk.Bound {
+			continue
+		}
+		if same && (n >= len(e.rolePool) || tk != e.rolePool[n]) {
+			same = false
+		}
+		n++
+	}
+	if n < 50 || n > 100 || n == len(e.Tokens) {
+		changed := e.rolePool != nil
+		e.rolePool = nil
+		return changed
+	}
+	if same && n == len(e.rolePool) {
+		return false
+	}
+	e.rolePool = make([]*Token, 0, n)
+	for _, tk := range e.Tokens {
+		if tk.Bound {
+			e.rolePool = append(e.rolePool, tk)
+		}
+	}
+	return true
+}
+
+// lowTokenPool uses the number of usable brushes, not queued credentials.
+func (e *Engine) lowTokenPool() bool {
+	if !e.layered() || len(e.Tokens) < 50 {
+		return false
+	}
+	n := 0
+	for _, tk := range e.Tokens {
+		if tk.Bound {
+			n++
+			if n > 100 {
+				return false
+			}
+		}
+	}
+	return n >= 50
+}
+
+// readyNearby spends an otherwise idle turn on a reachable pixel of the
+// same layer. Bound the search to two cells so spare work cannot pull a
+// region owner across the board or stall a nearly ready primary stroke.
+func (e *Engine) readyNearby(tk *Token, nowUs uint64) (int32, bool) {
+	if e.Rules.KUs == 0 {
+		return -1, false
+	}
+	w, h := e.T.W, e.T.H
+	cx, cy := int(tk.BrushIdx)%w, int(tk.BrushIdx)/w
+	if nowUs < tk.BrushT+e.Rules.C0Us {
+		return -1, false
+	}
+	reach := (nowUs - tk.BrushT - e.Rules.C0Us) / e.Rules.KUs
+	if reach > 2 {
+		reach = 2
+	}
+	for d := 0; d <= int(reach); d++ {
+		for dy := -d; dy <= d; dy++ {
+			y := cy + dy
+			if y < 0 || y >= h {
+				continue
+			}
+			dx := d - dy
+			if dy < 0 {
+				dx = d + dy
+			}
+			for _, x := range [...]int{cx - dx, cx + dx} {
+				if x < 0 || x >= w {
+					continue
+				}
+				idx := uint32(y*w + x)
+				pos := int(e.T.Pos[idx])
+				if pos < tk.LayerStart || pos >= tk.LayerEnd || e.inCaption(pos) || e.pendingUntil[idx] > nowUs {
+					continue
+				}
+				if e.needsPixel(pos) {
+					return int32(pos), true
+				}
+			}
+		}
+	}
+	return -1, false
+}
+
+// readyVisibleForeground lends one already-cooled stroke without changing
+// the brush's layer. Its own real background work has strict priority.
+func (e *Engine) readyVisibleForeground(tk *Token, now uint64) (int32, bool) {
+	w, h := e.T.W, e.T.H
+	fg := e.T.ForegroundCount()
+	cx, cy := int(tk.BrushIdx)%w, int(tk.BrushIdx)/w
+	reach := 8
+	if e.Rules.KUs > 0 {
+		reach = int(min(8, (now-tk.BrushT-e.Rules.C0Us)/e.Rules.KUs))
+	}
+	for d := 0; d <= reach; d++ {
+		for dy := -d; dy <= d; dy++ {
+			y := cy + dy
+			if y < 0 || y >= h {
+				continue
+			}
+			dx := d - abs(dy)
+			for _, x := range [2]int{cx - dx, cx + dx} {
+				if x < 0 || x >= w {
+					continue
+				}
+				idx := uint32(y*w + x)
+				pos := int(e.T.Pos[idx])
+				if pos < 0 || pos >= fg || e.inCaption(pos) || e.pendingUntil[idx] > now {
+					continue
+				}
+				if c, known := e.B.Belief(idx); known && c != e.T.Colors[pos] {
+					return int32(pos), true
+				}
+			}
+		}
+	}
+	return -1, false
 }
 
 // choose picks the next pixel for a token. A scout patrols contested spots; a
@@ -1536,6 +1733,62 @@ func (e *Engine) chooseScout(tk *Token, nowUs uint64) (int32, bool) {
 		}
 	}
 	return bestPos, bestPos >= 0
+}
+
+// chooseSurvey turns an idle scout into a low-rate sensor: a correct-colour
+// stroke still returns fresh sonar before the delayed public view sees a loss.
+func (e *Engine) chooseSurvey(tk *Token, nowUs uint64) (int32, bool) {
+	const minIntervalUs = 30_000_000
+	if len(e.workPos) == 0 || (tk.HasBrush && (nowUs < tk.BrushT || nowUs-tk.BrushT < minIntervalUs)) {
+		return -1, false
+	}
+	// Keep probes out of the initial build. Latch once the background is
+	// 95% correct so a later overwrite does not turn surveying off.
+	if !e.surveyMature {
+		if nowUs < e.surveyCheckAt {
+			return -1, false
+		}
+		e.surveyCheckAt = nowUs + 1_000_000
+		fg := e.T.ForegroundCount()
+		missingMax, missing := (e.T.Len()-fg)/20, 0
+		for pos := fg; pos < e.T.Len(); pos++ {
+			if e.needsPixel(pos) {
+				missing++
+				if missing > missingMax {
+					return -1, false
+				}
+			}
+		}
+		e.surveyMature = true
+	}
+	best := int32(-1)
+	var oldest uint64
+	bestDist := 0
+	start := 0
+	if !tk.HasBrush {
+		// Avoid making freshly bound scouts all survey the same stroke.
+		start = int(tk.Slot) * 997 % len(e.workPos)
+	}
+	for i := 0; i < len(e.workPos); i++ {
+		p := e.workPos[(start+i)%len(e.workPos)]
+		pos := int(p)
+		idx := e.T.Idx[pos]
+		if e.pendingUntil[idx] > nowUs || e.needsPixel(pos) {
+			continue
+		}
+		d := 0
+		if tk.HasBrush {
+			d = manhattan(tk.BrushIdx, idx, e.T.W)
+			if d > 14 || nowUs < tk.BrushT+e.Rules.C0Us+e.Rules.KUs*uint64(d) {
+				continue
+			}
+		}
+		seen := e.B.belTick[idx]
+		if best < 0 || seen < oldest || (seen == oldest && d < bestDist) {
+			best, oldest, bestDist = p, seen, d
+		}
+	}
+	return best, best >= 0
 }
 
 // chooseLayer is the cheapest absent pixel of the token's layer. It is the last
