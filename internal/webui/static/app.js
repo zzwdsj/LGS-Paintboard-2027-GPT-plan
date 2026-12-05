@@ -78,6 +78,7 @@ async function loadStats() {
     if (!r.ok) return;
     const s = await r.json();
     applyAccessMode(s.access_mode);
+    if (s.board_url) $("#board-link").href = s.board_url;
     $("#stat-bound").textContent = `${s.bound}/${s.tokens}`;
     $("#stat-keys").textContent = (s.access_keys || 0).toLocaleString("zh-CN");
     $("#stat-ok").textContent = s.paints_ok.toLocaleString("zh-CN");

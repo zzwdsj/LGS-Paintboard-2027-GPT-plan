@@ -94,6 +94,23 @@ a:hover { text-decoration: underline; }
   font-weight: 600;
 }
 
+/* Prominent jump to the public paintboard site. */
+.board-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: filter 0.12s, transform 0.12s;
+}
+.board-link:hover { filter: brightness(1.06); transform: translateY(-1px); }
+
 /* ---------- intro ---------- */
 
 .intro {
@@ -551,4 +568,5 @@ input::placeholder { color: #b0b3ba; }
   .stats > div:nth-child(3n) { border-right: 0; }
   .header-inner { height: 52px; }
   .brand { font-size: 14px; }
+  .board-link { padding: 6px 10px; font-size: 12px; }
 }

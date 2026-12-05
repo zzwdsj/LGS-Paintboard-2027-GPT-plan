@@ -578,6 +578,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"layer":         st.Layer,
 		"scale":         st.Scale,
 		"access_mode":   s.cachedAccessMode(),
+		"board_url":     s.server,
 	})
 }
 

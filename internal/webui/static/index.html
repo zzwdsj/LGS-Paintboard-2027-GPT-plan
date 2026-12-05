@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>洛谷冬日画板GPT计划</title>
-<link rel="stylesheet" href="/style.css?v=10">
+<link rel="stylesheet" href="/style.css?v=11">
 <link rel="icon" href="/target.png">
 </head>
 <body>
@@ -16,6 +16,7 @@
       <button class="tab active" data-panel="submit">提交</button>
       <button class="tab" data-panel="logs">绘画日志</button>
     </nav>
+    <a class="board-link" id="board-link" href="https://pb.ika.zip" target="_blank" rel="noreferrer">前往画板主页 <span aria-hidden="true">→</span></a>
   </div>
 </header>
 
@@ -38,33 +39,6 @@
       <img src="/target.png" alt="当前绘制目标">
       <figcaption>当前绘制目标</figcaption>
     </figure>
-  </section>
-
-  <section class="board-map" id="board-map">
-    <div class="board-map-head">
-      <div>
-        <h2>当前画布位置</h2>
-        <p class="hint" id="board-map-hint">正在等待机器人上报位置…</p>
-      </div>
-      <dl class="board-map-nums">
-        <div><dt>左上角坐标</dt><dd id="map-origin">–</dd></div>
-        <div><dt>图案尺寸</dt><dd id="map-size">–</dd></div>
-        <div><dt>前景进度</dt><dd id="map-progress">–</dd></div>
-        <div><dt>当前层</dt><dd id="map-layer">–</dd></div>
-      </dl>
-    </div>
-    <div class="adjust-progress hidden" id="adjust-progress">
-      <div class="adjust-progress-head">
-        <span id="adjust-progress-label">画面已调整，正在重新绘制…</span>
-        <span id="adjust-progress-value" class="mono">0%</span>
-      </div>
-      <div class="adjust-progress-track">
-        <div class="adjust-progress-bar" id="adjust-progress-bar"></div>
-      </div>
-    </div>
-    <div class="board-canvas" id="board-canvas">
-      <span class="board-box" id="board-box"></span>
-    </div>
   </section>
 
   <section class="panel" id="panel-submit">
@@ -109,6 +83,33 @@
     </div>
   </section>
 
+  <section class="board-map" id="board-map">
+    <div class="board-map-head">
+      <div>
+        <h2>当前画布位置</h2>
+        <p class="hint" id="board-map-hint">正在等待机器人上报位置…</p>
+      </div>
+      <dl class="board-map-nums">
+        <div><dt>左上角坐标</dt><dd id="map-origin">–</dd></div>
+        <div><dt>图案尺寸</dt><dd id="map-size">–</dd></div>
+        <div><dt>前景进度</dt><dd id="map-progress">–</dd></div>
+        <div><dt>当前层</dt><dd id="map-layer">–</dd></div>
+      </dl>
+    </div>
+    <div class="adjust-progress hidden" id="adjust-progress">
+      <div class="adjust-progress-head">
+        <span id="adjust-progress-label">画面已调整，正在重新绘制…</span>
+        <span id="adjust-progress-value" class="mono">0%</span>
+      </div>
+      <div class="adjust-progress-track">
+        <div class="adjust-progress-bar" id="adjust-progress-bar"></div>
+      </div>
+    </div>
+    <div class="board-canvas" id="board-canvas">
+      <span class="board-box" id="board-box"></span>
+    </div>
+  </section>
+
   <section class="panel hidden" id="panel-logs">
     <div class="panel-head">
       <h2>绘画日志</h2>
@@ -143,6 +144,6 @@
   </div>
 </footer>
 
-<script src="/app.js?v=10"></script>
+<script src="/app.js?v=11"></script>
 </body>
 </html>
