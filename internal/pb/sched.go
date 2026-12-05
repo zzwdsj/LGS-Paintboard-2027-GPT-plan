@@ -727,21 +727,27 @@ func (e *Engine) rebuildAid() {
 		}
 		return regionAt{}, false
 	}
-	// Phase one: every fight gets its helpers before any backfill, so a single
-	// hotspot cannot eat the whole budget and leave the next one alone.
+	// Phase one: every fight gets a helper before any fight gets a second one, so
+	// a tight budget (few regions left at the end of the picture) still covers
+	// every contested area instead of feeding only the lowest index.
 	var holes []regionAt
-	for _, c := range contested {
-		if budget <= 0 {
-			break
-		}
-		cands := neighbourhood(c, aidMaxDepth)
-		for got := 0; got < aidPerRegion && budget > 0; got++ {
+	got := make([]int, n)
+	for round := 0; round < aidPerRegion && budget > 0; round++ {
+		for _, c := range contested {
+			if budget <= 0 {
+				break
+			}
+			if got[c] != round {
+				continue
+			}
+			cands := neighbourhood(c, aidMaxDepth)
 			d, ok := pick(cands)
 			if !ok {
-				break
+				continue
 			}
 			e.Tokens[tokOf[d.region]].AidRegion = c
 			budget--
+			got[c]++
 			holes = append(holes, d)
 		}
 	}
