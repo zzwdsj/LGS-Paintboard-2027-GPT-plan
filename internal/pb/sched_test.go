@@ -906,9 +906,9 @@ func TestLatencyDrivesContestedRegion(t *testing.T) {
 }
 
 // TestContestedHotspotCascadesToNeighbourRegions checks the chain reaction from
-// the goal: when the areas right around a hotspot are all busy, help is pulled
-// from farther out, and the areas those helpers leave get replacements of their
-// own, ring by ring.
+// the goal: a contested region pulls tokens in from its surroundings, and every
+// area those helpers leave gets a replacement of its own, ring by ring, so the
+// fight never uncovers a gap somewhere else.
 func TestContestedHotspotCascadesToNeighbourRegions(t *testing.T) {
 	const w, h = 30, 30
 	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
@@ -938,8 +938,9 @@ func TestContestedHotspotCascadesToNeighbourRegions(t *testing.T) {
 		e.attempted[p] = true
 		e.paintAt[p] = painted
 	}
-	// Every direct neighbour still has work of its own, so nobody in the first
-	// ring is free and the chain has to reach farther out.
+	// Every surrounding region still has unpainted pixels of its own, exactly
+	// like the board during the first sweep: help must come anyway, and the
+	// holes it leaves must be refilled outward.
 	for _, u := range e.workAdj[hot] {
 		p := e.workPos[e.workStart[u]]
 		b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 300)
@@ -959,27 +960,63 @@ func TestContestedHotspotCascadesToNeighbourRegions(t *testing.T) {
 	if donors != aidPerRegion {
 		t.Fatalf("got %d donors for the hotspot, want %d", donors, aidPerRegion)
 	}
-	for _, r := range donorRegions {
-		direct := false
-		for _, u := range e.workAdj[hot] {
-			if u == r {
-				direct = true
-			}
-		}
-		if direct {
-			t.Fatalf("donor came from busy neighbour %d", r)
-		}
-	}
 	// The regions those donors left must have replacements of their own.
-	refilled := false
-	for _, tk := range toks {
-		for _, r := range donorRegions {
+	for _, r := range donorRegions {
+		refilled := false
+		for _, tk := range toks {
 			if tk.AidRegion == r {
 				refilled = true
 			}
 		}
+		if !refilled {
+			t.Fatalf("donor region %d got no replacement; the chain stopped at the hotspot", r)
+		}
 	}
-	if !refilled {
-		t.Fatalf("no token was pulled into the donor regions %v; the chain stopped at the hotspot", donorRegions)
+}
+
+// TestOneFightDoesNotStarveTheNext checks that the aid budget is shared: two
+// distant fights each get their full pair of helpers instead of the first one
+// consuming everything.
+func TestOneFightDoesNotStarveTheNext(t *testing.T) {
+	const w, h = 40, 40
+	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
+	inFG := func(x, y int) bool { return x >= 4 && x < 36 && y >= 4 && y < 36 }
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, inFG(x, y) },
+		func(x, y int) (uint32, bool) { return bgCol, !inFG(x, y) },
+	)
+	b := NewBoard(w, h)
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
+	}
+	var toks []*Token
+	for i := 0; i < 32; i++ {
+		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	painted := time.Now().Add(-5 * time.Second).UnixNano()
+	fights := []int{2, len(e.workN) - 3}
+	for _, f := range fights {
+		for k := 0; k < 10 && k < e.workN[f]; k++ {
+			p := e.workPos[e.workStart[f]+k]
+			b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 200)
+			e.attempted[p] = true
+			e.paintAt[p] = painted
+		}
+	}
+	e.refreshDamage()
+	perFight := make(map[int]int)
+	for _, tk := range toks {
+		if tk.AidRegion >= 0 {
+			perFight[tk.AidRegion]++
+		}
+	}
+	for _, f := range fights {
+		if !e.workFast[f] || e.workLost[f] == 0 {
+			t.Fatalf("fight in region %d not measured: fast=%v lost=%d", f, e.workFast[f], e.workLost[f])
+		}
+		if perFight[f] != aidPerRegion {
+			t.Fatalf("region %d got %d helpers, want %d (all assignments %v)", f, perFight[f], aidPerRegion, perFight)
+		}
 	}
 }

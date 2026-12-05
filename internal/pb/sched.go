@@ -627,8 +627,10 @@ func (e *Engine) refreshWorkFast() {
 // rebuildAid pulls help into contested regions from their neighbours and keeps
 // refilling the areas those helpers came from, so a fight drags in a chain: a
 // neighbour covers the hotspot, the neighbour's neighbour covers the area the
-// neighbour left, and so on outward. Donors are only taken from regions that
-// are currently clean and quiet, so a fight never uncovers another problem area.
+// neighbour left, and so on outward. A donor may still have strokes left in its
+// own area — during the first sweep almost every region does — because that is
+// exactly what the backfill chain is for. Donors are never taken from a region
+// that is itself being fought over.
 func (e *Engine) rebuildAid() {
 	n := len(e.workN)
 	for _, tk := range e.Tokens {
@@ -649,10 +651,6 @@ func (e *Engine) rebuildAid() {
 			tokOf[tk.Region] = i
 		}
 	}
-	budget := n / 3
-	if budget < 1 {
-		budget = 1
-	}
 	// Only regions that actually lost pixels we painted are helped, and the
 	// worst fight is served first: workFast alone also marks the neighbouring
 	// regions that merely share a tile with the reverted pixels, so using it to
@@ -663,6 +661,9 @@ func (e *Engine) rebuildAid() {
 			contested = append(contested, c)
 		}
 	}
+	if len(contested) == 0 {
+		return
+	}
 	sort.SliceStable(contested, func(i, j int) bool {
 		a, b := contested[i], contested[j]
 		if e.workLost[a] != e.workLost[b] {
@@ -670,72 +671,98 @@ func (e *Engine) rebuildAid() {
 		}
 		return a < b
 	})
-	// ask is one region that needs a helper. A contested region asks for a
-	// couple of attackers and spends the aid budget; an area whose owner was
-	// pulled away asks for one replacement, which is bookkeeping rather than
-	// reinforcement and therefore does not spend that budget. This keeps one
-	// hotspot from starving the next: every fight gets its pair first, and the
-	// backfill chains only fill the holes the pairs leave behind.
-	type ask struct {
+	busy := make([]bool, n)
+	for r := 0; r < n; r++ {
+		busy[r] = e.regionNeedsWork(r)
+	}
+	budget := n / 3
+	if budget < 1 {
+		budget = 1
+	}
+	type regionAt struct {
 		region int
 		depth  int
-		want   int
-		root   bool
+	}
+	// neighbourhood lists the regions around from, nearest ring first.
+	neighbourhood := func(from, maxDepth int) []regionAt {
+		var out []regionAt
+		seen := make([]bool, n)
+		seen[from] = true
+		frontier := []int{from}
+		for depth := 1; depth <= maxDepth && len(frontier) > 0; depth++ {
+			var next []int
+			for _, v := range frontier {
+				for _, u := range e.workAdj[v] {
+					if seen[u] {
+						continue
+					}
+					seen[u] = true
+					out = append(out, regionAt{region: u, depth: depth})
+					next = append(next, u)
+				}
+			}
+			frontier = next
+		}
+		return out
 	}
 	used := make([]bool, len(e.Tokens))
+	// pick takes the nearest region whose token is free, preferring one that is
+	// already clean so a fight uncovers as little half-painted area as possible.
+	pick := func(cands []regionAt) (regionAt, bool) {
+		for pass := 0; pass < 2; pass++ {
+			for _, c := range cands {
+				if e.workFast[c.region] {
+					continue
+				}
+				ti := tokOf[c.region]
+				if ti < 0 || used[ti] {
+					continue
+				}
+				if pass == 0 && busy[c.region] {
+					continue
+				}
+				used[ti] = true
+				return c, true
+			}
+		}
+		return regionAt{}, false
+	}
+	// Phase one: every fight gets its helpers before any backfill, so a single
+	// hotspot cannot eat the whole budget and leave the next one alone.
+	var holes []regionAt
 	for _, c := range contested {
 		if budget <= 0 {
 			break
 		}
-		queue := []ask{{region: c, want: aidPerRegion, root: true}}
-		for len(queue) > 0 {
-			a := queue[0]
-			queue = queue[1:]
-			if a.depth >= aidMaxDepth {
-				continue
+		cands := neighbourhood(c, aidMaxDepth)
+		for got := 0; got < aidPerRegion && budget > 0; got++ {
+			d, ok := pick(cands)
+			if !ok {
+				break
 			}
-			// Search outward ring by ring until this region has its helpers: the
-			// first ring may be busy, so the chain reaches a few areas farther out.
-			seen := make([]bool, n)
-			seen[a.region] = true
-			frontier := []int{a.region}
-			got := 0
-			maxRing := aidMaxDepth - a.depth
-			for ring := 0; ring < maxRing && got < a.want && len(frontier) > 0 && (!a.root || budget > 0); ring++ {
-				var next []int
-				for _, v := range frontier {
-					for _, u := range e.workAdj[v] {
-						if seen[u] {
-							continue
-						}
-						seen[u] = true
-						ti := tokOf[u]
-						if ti >= 0 && !used[ti] && !e.workFast[u] && !e.regionNeedsWork(u) {
-							if a.root {
-								if budget <= 0 {
-									break
-								}
-								budget--
-							}
-							e.Tokens[ti].AidRegion = a.region
-							used[ti] = true
-							got++
-							// The area this token left is now short-handed, so it asks
-							// for a replacement of its own one level deeper.
-							queue = append(queue, ask{region: u, depth: a.depth + 1, want: 1})
-							if got >= a.want {
-								break
-							}
-						}
-						next = append(next, u)
-					}
-					if got >= a.want {
-						break
-					}
-				}
-				frontier = next
-			}
+			e.Tokens[tokOf[d.region]].AidRegion = c
+			budget--
+			holes = append(holes, d)
 		}
+	}
+	// Phase two: every area a helper left asks its own neighbours for a
+	// replacement, and their neighbours do the same, ring by ring, until the
+	// budget runs out. This is the cascade the picture backfills itself with.
+	for i := 0; i < len(holes); i++ {
+		if budget <= 0 {
+			break
+		}
+		h := holes[i]
+		if h.depth >= aidMaxDepth {
+			continue
+		}
+		rep, ok := pick(neighbourhood(h.region, aidMaxDepth-h.depth))
+		if !ok {
+			continue
+		}
+		e.Tokens[tokOf[rep.region]].AidRegion = h.region
+		budget--
+		holes = append(holes, regionAt{region: rep.region, depth: h.depth + rep.depth})
 	}
 }
 
