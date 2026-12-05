@@ -73,6 +73,37 @@ func (s *Store) DeleteToken(id string) ([16]byte, bool) {
 	return st.Secret, true
 }
 
+// DeleteInvalidKeyTokens removes every token that was obtained from an access
+// key and has been rejected as invalid. Manually submitted or still queued
+// tokens are kept. The removed secrets are returned so the caller can also drop
+// them from the bot.
+func (s *Store) DeleteInvalidKeyTokens() [][16]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var removed [][16]byte
+	keep := s.order[:0]
+	for _, id := range s.order {
+		st := s.byID[id]
+		if st.FromKey && st.Status == "invalid" {
+			delete(s.byID, id)
+			delete(s.byKey, st.Secret)
+			delete(s.dirty, id)
+			removed = append(removed, st.Secret)
+			continue
+		}
+		keep = append(keep, id)
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	s.order = keep
+	s.persistRegistryLocked()
+	for _, secret := range removed {
+		os.Remove(s.logsPath(tokenID(secret)))
+	}
+	return removed
+}
+
 // DeleteKey removes a stored access key.
 func (s *Store) DeleteKey(key string) bool {
 	s.mu.Lock()

@@ -90,6 +90,35 @@ func TestStoreBindFailureMarksInvalid(t *testing.T) {
 	}
 }
 
+func TestStoreDeleteInvalidKeyTokens(t *testing.T) {
+	s := newTestStore(t)
+	valid := testSecret(0x11)
+	dead := testSecret(0x12)
+	manualDead := testSecret(0x13)
+	queued := testSecret(0x14)
+	s.AddWithSource(valid, true)
+	s.AddWithSource(dead, true)
+	s.AddWithSource(manualDead, false)
+	s.AddWithSource(queued, true)
+	s.OnBind(pb.BindEvent{Token: valid, Status: pb.StatusOK})
+	s.OnBind(pb.BindEvent{Token: dead, Status: pb.StatusBadToken})
+	s.OnBind(pb.BindEvent{Token: manualDead, Status: pb.StatusBadToken})
+
+	removed := s.DeleteInvalidKeyTokens()
+	if len(removed) != 1 || removed[0] != dead {
+		t.Fatalf("removed = %v, want only the invalid access-key token", removed)
+	}
+	if s.Exists(dead) {
+		t.Fatal("invalid access-key token is still stored")
+	}
+	if !s.Exists(valid) || !s.Exists(manualDead) || !s.Exists(queued) {
+		t.Fatal("purge removed a token it should keep")
+	}
+	if again := s.DeleteInvalidKeyTokens(); len(again) != 0 {
+		t.Fatalf("second purge removed %d tokens", len(again))
+	}
+}
+
 func TestStoreUnknownEventsIgnored(t *testing.T) {
 	s := newTestStore(t)
 	s.OnBind(pb.BindEvent{Token: testSecret(0x55), Status: pb.StatusOK})

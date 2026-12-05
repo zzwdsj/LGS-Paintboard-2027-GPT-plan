@@ -96,6 +96,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/tokens", s.adminGuard(s.handleAdminTokens))
 	mux.HandleFunc("POST /admin/api/tokens", s.adminGuard(s.handleAdminTokens))
 	mux.HandleFunc("DELETE /admin/api/tokens/item", s.adminGuard(s.handleAdminTokenItem))
+	mux.HandleFunc("POST /admin/api/tokens/purge-invalid", s.adminGuard(s.handleAdminPurgeInvalid))
 	mux.HandleFunc("GET /admin/api/keys", s.adminGuard(s.handleAdminKeys))
 	mux.HandleFunc("DELETE /admin/api/keys", s.adminGuard(s.handleAdminKeys))
 	mux.HandleFunc("GET /admin/api/policy", s.adminGuard(s.handleAdminPolicy))

@@ -466,6 +466,21 @@ func (s *Server) handleAdminTokenItem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// handleAdminPurgeInvalid deletes access-key tokens that the server rejected as
+// invalid, removing them from the registry and the live drawing pool.
+func (s *Server) handleAdminPurgeInvalid(w http.ResponseWriter, r *http.Request) {
+	var req actionPasswordRequest
+	if !s.decodeAction(w, r, &req, 4<<10) {
+		return
+	}
+	secrets := s.store.DeleteInvalidKeyTokens()
+	for _, secret := range secrets {
+		s.bot.RemoveToken(secret)
+	}
+	s.log.Printf("admin: purge invalid key tokens removed=%d", len(secrets))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": len(secrets)})
+}
+
 // handleAdminKeys lists or deletes access keys.
 func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {

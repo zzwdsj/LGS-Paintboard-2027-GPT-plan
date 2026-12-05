@@ -328,6 +328,20 @@ async function loadTokens() {
 
 $("#tokens-refresh").addEventListener("click", loadTokens);
 
+$("#tokens-purge-invalid").addEventListener("click", async () => {
+  const pass = await askPassword("将删除所有由 Access Key 换取、且已被服务器判定为无效的 token，并从绘制队列中移除。请输入管理员密码确认。");
+  if (pass === null) return;
+  try {
+    const d = await api("/admin/api/tokens/purge-invalid", {
+      method: "POST",
+      body: JSON.stringify({ password: pass }),
+    });
+    alert(d.removed ? `已删除 ${d.removed} 个失效 token` : "没有失效的免验证 token");
+    loadTokens();
+    loadOverview();
+  } catch (e) { alert(e.message); }
+});
+
 $("#token-add").addEventListener("click", async () => {
   const raw = $("#token-input").value;
   const tokens = raw.split(/[\s,;，；]+/).map((s) => s.trim()).filter(Boolean);
