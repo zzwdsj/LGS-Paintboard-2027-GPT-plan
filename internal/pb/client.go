@@ -185,6 +185,13 @@ const (
 	// strictMoveRadius bounds a relocation on the official server, where brush
 	// travel costs k=1 s per pixel and the public view is 10 minutes stale.
 	strictMoveRadius = 140
+	// A relocation throws away every painted pixel, so it only happens when the
+	// picture is genuinely losing ground: more than half of the work regions
+	// must have been losing pixels to somebody else for relocateLoseFor. A
+	// single hotspot is handled by the aid crew instead.
+	relocateLoseShareNum = 1
+	relocateLoseShareDen = 2
+	relocateLoseFor      = 2 * time.Minute
 
 	// Token-count sizing is deliberately slow. A resize resets all progress,
 	// so the token count must be stable for tokenSettle and resizes are at least
@@ -742,11 +749,12 @@ func (b *Bot) onTick(t *Tick) {
 // that our own pixels are being overwritten. The first call picks the initial
 // position from the canvas alone.
 //
-// Relocation is deliberately conservative: the current spot has to be busy or
-// the picture has to be overwritten repeatedly, several consecutive surveys
-// have to agree, and the candidate has to be clearly quieter. A mostly complete
-// picture normally stays put, unless the current spot is measurably hot: then
-// the progress would be erased anyway, so moving to a quiet spot is cheaper.
+// Relocation is deliberately conservative: the picture only moves when most of
+// its work regions have been losing pixels to somebody else for a sustained
+// time. A single contested spot is left to the aid crew, because abandoning the
+// spot would throw away every pixel painted elsewhere. On top of that the
+// current spot has to be busy or overwritten repeatedly and the candidate has to
+// be clearly quieter.
 func (b *Bot) maybeRelocate(initial bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -794,6 +802,17 @@ func (b *Bot) maybeRelocate(initial bool) {
 		return
 	}
 	iw, ih := x1-x0, y1-y0
+	if !initial {
+		// A move discards all progress, so it needs a picture-wide defeat, not
+		// one hotspot: most work regions must have been losing for a while.
+		// Plain targets without a region layout keep the older signal-based
+		// behaviour.
+		if losing, regions := b.eng.LongLosingRegions(relocateLoseFor); regions > 0 && losing*relocateLoseShareDen <= regions*relocateLoseShareNum {
+			b.log.Printf("survey: logo at (%d,%d) losing %d/%d regions for %s, stay put", x0, y0, losing, regions, relocateLoseFor)
+			b.badStreak, b.moveStreak = 0, 0
+			return
+		}
+	}
 	opt := PlacementOptions{
 		BoardW:       b.board.W,
 		BoardH:       b.board.H,

@@ -1020,3 +1020,63 @@ func TestOneFightDoesNotStarveTheNext(t *testing.T) {
 		}
 	}
 }
+
+// TestLongLosingNeedsSustainedFight checks the engine side of the relocation
+// gate: losing pixels once is not enough to count as a long fight, and a short
+// clean lull does not restart the clock either.
+func TestLongLosingNeedsSustainedFight(t *testing.T) {
+	const w, h = 30, 30
+	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
+	inFG := func(x, y int) bool { return x >= 4 && x < 26 && y >= 4 && y < 26 }
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, inFG(x, y) },
+		func(x, y int) (uint32, bool) { return bgCol, !inFG(x, y) },
+	)
+	b := NewBoard(w, h)
+	var toks []*Token
+	for i := 0; i < 16; i++ {
+		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	if len(e.workN) == 0 {
+		t.Fatal("no work regions")
+	}
+	// Every region loses every pixel it painted, one second after painting.
+	painted := time.Now().Add(-time.Second).UnixNano()
+	for r := range e.workN {
+		for _, p := range e.workPos[e.workStart[r] : e.workStart[r]+e.workN[r]] {
+			pos := int(p)
+			b.applyObs(tgt.Idx[pos], RGBA(9, 9, 9), 200)
+			e.attempted[pos] = true
+			e.paintAt[pos] = painted
+		}
+	}
+	e.refreshDamage()
+	if losing, _ := e.LongLosingRegions(relocateLoseFor); losing != 0 {
+		t.Fatalf("a fresh fight reports %d long-losing regions, want 0", losing)
+	}
+	// Pretend those fights have been going on for minutes.
+	old := time.Now().Add(-relocateLoseFor - time.Minute).UnixNano()
+	for r := range e.workLoseSince {
+		if e.workLoseSince[r] != 0 {
+			e.workLoseSince[r] = old
+			e.workLoseAt[r] = time.Now().UnixNano()
+		}
+	}
+	if losing, total := e.LongLosingRegions(relocateLoseFor); losing != total || total != len(e.workN) {
+		t.Fatalf("long fights = %d/%d, want %d/%d", losing, total, len(e.workN), len(e.workN))
+	}
+	// A short clean lull keeps the fight alive ...
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 300)
+	}
+	e.refreshDamage()
+	if losing, _ := e.LongLosingRegions(relocateLoseFor); losing != len(e.workN) {
+		t.Fatalf("a lull reset the fight too early: %d long-losing regions", losing)
+	}
+	// ... while a full grace period without losses ends it.
+	e.refreshWorkFast(time.Now().Add(loseGrace + time.Second).UnixNano())
+	if losing, _ := e.LongLosingRegions(relocateLoseFor); losing != 0 {
+		t.Fatalf("a quiet region still counts as losing: %d regions", losing)
+	}
+}

@@ -164,6 +164,12 @@ type Engine struct {
 	workAdj   [][]int
 	workFast  []bool // work region is being reverted faster than it can be painted
 	workLost  []int  // work region pixels we painted that are wrong again
+	// workLoseSince is when a work region first lost pixels in its current
+	// sustained fight; workLoseAt is the last refresh that still saw a loss.
+	// Together they tell a long fight apart from a single noisy survey, which is
+	// what relocation asks for.
+	workLoseSince []int64
+	workLoseAt    []int64
 
 	// paintAt is the local time of our last accepted paint per foreground
 	// position. When the pixel is seen wrong again, the elapsed time is the
@@ -187,6 +193,10 @@ const (
 	// aidPerRegion is how many neighbours join one contested region. The
 	// inverted owner keeps painting it as well.
 	aidPerRegion = 2
+	// loseGrace keeps a fight alive across a short lull. A region only leaves
+	// its losing streak once no lost pixel was seen there for this long, so one
+	// clean survey in the middle of a fight does not restart the clock.
+	loseGrace = 30 * time.Second
 )
 
 // NewEngine assigns equal chunks to the tokens.
@@ -214,6 +224,7 @@ func (e *Engine) buildRegions() {
 	e.linePos = [6][]int32{}
 	e.workStart, e.workN, e.workPos, e.posWork = nil, nil, nil, nil
 	e.workLine, e.workAdj, e.workFast, e.workLost = nil, nil, nil, nil
+	e.workLoseSince, e.workLoseAt = nil, nil
 	e.regRev, e.regRevN, e.regRevAt, e.regFast = nil, nil, nil, nil
 	fgN := e.T.ForegroundCount()
 	if fgN == 0 {
@@ -524,7 +535,7 @@ func (e *Engine) refreshDamage() {
 		}
 	}
 	e.updateContest(now)
-	e.refreshWorkFast()
+	e.refreshWorkFast(now)
 	e.rebuildAid()
 	if totalPx == 0 || totalW == 0 {
 		e.score = 1
@@ -596,7 +607,9 @@ func (e *Engine) updateContest(now int64) {
 // refreshWorkFast marks the work regions that contain at least one fast tile.
 // workLost counts the pixels we painted there that are wrong again, so aid only
 // follows an actual loss instead of a whole tile that merely overlaps a fight.
-func (e *Engine) refreshWorkFast() {
+// It also times how long each region has been losing, which is what relocation
+// uses to tell a sustained fight from a single survey.
+func (e *Engine) refreshWorkFast(now int64) {
 	for r := range e.workFast {
 		e.workFast[r] = false
 	}
@@ -622,6 +635,37 @@ func (e *Engine) refreshWorkFast() {
 			}
 		}
 	}
+	for r := range e.workFast {
+		if e.workFast[r] && e.workLost[r] > 0 {
+			if e.workLoseSince[r] == 0 {
+				e.workLoseSince[r] = now
+			}
+			e.workLoseAt[r] = now
+			continue
+		}
+		// Stay in the fight across a short lull: only forget it once the region
+		// has been clean for loseGrace, so the survey that happens to see it
+		// repainted does not restart a long fight.
+		if e.workLoseSince[r] != 0 && now-e.workLoseAt[r] > int64(loseGrace) {
+			e.workLoseSince[r], e.workLoseAt[r] = 0, 0
+		}
+	}
+}
+
+// LongLosingRegions reports how many work regions have been losing pixels to
+// somebody else continuously for at least forDur, and how many work regions
+// there are in total. Relocation uses it: abandoning the picture only pays off
+// when most of it is being held down, not when one spot flares up.
+func (e *Engine) LongLosingRegions(forDur time.Duration) (losing, total int) {
+	now := time.Now().UnixNano()
+	cutoff := now - int64(forDur)
+	for r := range e.workN {
+		total++
+		if e.workLoseSince[r] != 0 && e.workLoseSince[r] <= cutoff {
+			losing++
+		}
+	}
+	return
 }
 
 // rebuildAid pulls help into contested regions from their neighbours and keeps
@@ -1015,6 +1059,7 @@ func (e *Engine) scoutCrewSize(n int) int {
 func (e *Engine) layoutWork(conv int) {
 	e.workStart, e.workN, e.workPos, e.posWork = nil, nil, nil, nil
 	e.workLine, e.workAdj, e.workFast, e.workLost = nil, nil, nil, nil
+	e.workLoseSince, e.workLoseAt = nil, nil
 	fgN := e.T.ForegroundCount()
 	if conv <= 0 || fgN == 0 {
 		return
@@ -1091,6 +1136,8 @@ func (e *Engine) layoutWork(conv int) {
 		}
 		e.workFast = make([]bool, len(e.workN))
 		e.workLost = make([]int, len(e.workN))
+		e.workLoseSince = make([]int64, len(e.workN))
+		e.workLoseAt = make([]int64, len(e.workN))
 		e.buildWorkAdjacency(fgN)
 		return
 	}
@@ -1117,6 +1164,8 @@ func (e *Engine) layoutWork(conv int) {
 	}
 	e.workFast = make([]bool, len(e.workN))
 	e.workLost = make([]int, len(e.workN))
+	e.workLoseSince = make([]int64, len(e.workN))
+	e.workLoseAt = make([]int64, len(e.workN))
 	e.buildWorkAdjacency(fgN)
 }
 

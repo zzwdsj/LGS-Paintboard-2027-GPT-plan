@@ -436,7 +436,7 @@ func TestRelocateOnlyWhenTerrainCannotContinue(t *testing.T) {
 	tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) {
 		return white, x < 10 && y < 10
 	})
-	setup := func(crowded bool) (*Bot, *int) {
+	setup := func(crowded bool, longLose int) (*Bot, *int) {
 		moves := 0
 		bot := New(Config{
 			Target: tgt, Scale: 1, MaxScale: 4, PxPerToken: 85,
@@ -448,7 +448,23 @@ func TestRelocateOnlyWhenTerrainCannotContinue(t *testing.T) {
 		})
 		bot.toks = []*Token{{}, {}, {}, {}}
 		bot.eng = NewEngine(tgt, bot.board, bot.toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+		// Regions are only laid out for layered targets; a plain target keeps
+		// whole chunks. Lay them out here so the relocation gate sees real work
+		// regions, as it does in production.
+		bot.eng.layoutWork(len(bot.toks))
 		bot.initialPos = false
+		// longLose < 0 marks every work region as a long fight; a smaller count
+		// marks only that many, to model a single hotspot.
+		if longLose != 0 {
+			n := longLose
+			if n < 0 || n > len(bot.eng.workN) {
+				n = len(bot.eng.workN)
+			}
+			for r := 0; r < n; r++ {
+				bot.eng.workLoseSince[r] = time.Now().Add(-relocateLoseFor - time.Minute).UnixNano()
+				bot.eng.workLoseAt[r] = time.Now().UnixNano()
+			}
+		}
 		if crowded {
 			for y := 0; y < 40; y++ {
 				for x := 0; x < 40; x++ {
@@ -462,7 +478,7 @@ func TestRelocateOnlyWhenTerrainCannotContinue(t *testing.T) {
 		return bot, &moves
 	}
 	t.Run("starved terrain moves", func(t *testing.T) {
-		bot, moves := setup(true)
+		bot, moves := setup(true, -1)
 		bot.maybeRelocate(false)
 		time.Sleep(2 * time.Millisecond)
 		bot.maybeRelocate(false)
@@ -471,12 +487,23 @@ func TestRelocateOnlyWhenTerrainCannotContinue(t *testing.T) {
 		}
 	})
 	t.Run("quiet terrain stays", func(t *testing.T) {
-		bot, moves := setup(false)
+		bot, moves := setup(false, 0)
 		bot.maybeRelocate(false)
 		time.Sleep(2 * time.Millisecond)
 		bot.maybeRelocate(false)
 		if *moves != 0 {
 			t.Fatalf("moves = %d, want 0 while the terrain can still hold the picture", *moves)
+		}
+	})
+	t.Run("one hotspot stays", func(t *testing.T) {
+		// A busy spot alone must not abandon the rest of the picture: the aid
+		// crew repairs it in place.
+		bot, moves := setup(true, 1)
+		bot.maybeRelocate(false)
+		time.Sleep(2 * time.Millisecond)
+		bot.maybeRelocate(false)
+		if *moves != 0 {
+			t.Fatalf("moves = %d, want 0 while only a few regions are losing", *moves)
 		}
 	})
 }
@@ -499,6 +526,9 @@ func TestRelocateLeavesHotSpotDespiteProgress(t *testing.T) {
 	})
 	bot.toks = []*Token{{}, {}, {}, {}}
 	bot.eng = NewEngine(tgt, bot.board, bot.toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	// Plain targets get whole chunks; lay out the work regions the relocation
+	// gate reads, as a layered production target would.
+	bot.eng.layoutWork(len(bot.toks))
 	bot.initialPos = false
 	// The canvas already matches the target, so the picture is "complete" and
 	// would normally stay put.
@@ -507,13 +537,20 @@ func TestRelocateLeavesHotSpotDespiteProgress(t *testing.T) {
 		colors[i] = white
 	}
 	bot.board.ApplySnapshot(&Snapshot{W: w, H: h, Version: 1, Colors: colors})
-	// But the current spot keeps being repainted by somebody else.
+	// But the current spot keeps being repainted by somebody else, and most
+	// regions have been losing for a while, so staying would only feed the
+	// hotspot.
 	for i := 0; i < 200; i++ {
 		for y := 0; y < 10; y++ {
 			for x := 0; x < 10; x++ {
 				bot.board.bumpHeat(uint32(y*w+x), red)
 			}
 		}
+	}
+	since := time.Now().Add(-relocateLoseFor - time.Minute).UnixNano()
+	for r := range bot.eng.workN {
+		bot.eng.workLoseSince[r] = since
+		bot.eng.workLoseAt[r] = time.Now().UnixNano()
 	}
 	bot.maybeRelocate(false)
 	if moves != 1 {
