@@ -539,8 +539,8 @@ func TestCaptionCrewOwnsCaption(t *testing.T) {
 			crew++
 		}
 	}
-	if crew != 1 {
-		t.Fatalf("caption crew = %d, want 1 for 12 tokens", crew)
+	if crew != 2 {
+		t.Fatalf("caption crew = %d, want 2 for 12 tokens (12 caption cells of 140 foreground pixels)", crew)
 	}
 
 	// Everything except the caption is already correct.

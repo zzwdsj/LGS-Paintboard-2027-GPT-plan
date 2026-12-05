@@ -378,12 +378,20 @@ func (e *Engine) captionCrewSize(n int) int {
 	if n < 2 || e.T == nil || !e.T.HasCaption() || len(e.capList) == 0 {
 		return 0
 	}
-	c := n / 20
+	fgN := e.T.ForegroundCount()
+	if fgN <= 0 {
+		return 0
+	}
+	// The four caption lines plus their halos are a large share of the
+	// foreground, so the crew has to be a matching share of the tokens. A fixed
+	// crew of a token or two paints the text orders of magnitude slower than the
+	// figure, and a contested board never lets the line finish.
+	c := (n*len(e.capList) + fgN - 1) / fgN
 	if c < 1 {
 		c = 1
 	}
-	if c > 3 {
-		c = 3
+	if c > n/3 {
+		c = n / 3
 	}
 	if c > n-1 {
 		c = n - 1
@@ -410,7 +418,11 @@ func (e *Engine) Repartition() {
 		for i, tk := range e.Tokens {
 			if i < crew {
 				tk.CaptionCrew = true
-				tk.ChunkStart, tk.ChunkEnd = 0, fgN
+				// Crew tokens split the caption list, which follows the same
+				// Hilbert order as the foreground, so each slice stays spatially
+				// compact and brush travel stays short.
+				tk.ChunkStart = i * len(e.capList) / crew
+				tk.ChunkEnd = (i + 1) * len(e.capList) / crew
 				tk.ChunkBlock, tk.ChunkStride = 0, 0
 				tk.LayerStart, tk.LayerEnd = 0, fgN
 				continue
@@ -452,7 +464,8 @@ func (e *Engine) Repartition() {
 	for i, tk := range e.Tokens {
 		if i < crew {
 			tk.CaptionCrew = true
-			tk.ChunkStart, tk.ChunkEnd = 0, fgN
+			tk.ChunkStart = i * len(e.capList) / crew
+			tk.ChunkEnd = (i + 1) * len(e.capList) / crew
 			tk.ChunkBlock, tk.ChunkStride = 0, 0
 			tk.LayerStart, tk.LayerEnd = 0, fgN
 			continue
@@ -751,9 +764,19 @@ func (e *Engine) inCaption(pos int) bool {
 // crew never wanders into the logo or background, so the line stays readable
 // while the other tokens are busy elsewhere.
 func (e *Engine) chooseCaption(tk *Token, nowUs uint64) (int32, bool) {
+	start, end := tk.ChunkStart, tk.ChunkEnd
+	if start < 0 {
+		start = 0
+	}
+	if start > len(e.capList) {
+		start = len(e.capList)
+	}
+	if end < start || end > len(e.capList) {
+		end = len(e.capList)
+	}
 	bestPos := int32(-1)
 	bestDist := 0
-	for _, p := range e.capList {
+	for _, p := range e.capList[start:end] {
 		pos := int(p)
 		if pos < 0 || pos >= len(e.T.Idx) {
 			continue
