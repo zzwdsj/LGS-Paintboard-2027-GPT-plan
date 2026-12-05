@@ -771,11 +771,15 @@ func (b *Bot) maybeRelocate(initial bool) {
 		CurrentY:     y0,
 		AvoidCurrent: !initial,
 	}
+	occ := b.board.OccupancyOutside(0, 0, 0, 0)
 	if !initial {
 		opt.MaxDist = maxDist
 		opt.PrefNear = prefNear
+		// Our current picture rectangle: its pixels are our own work even though
+		// they use the logo palette, which is otherwise treated as foreign.
+		opt.SelfX, opt.SelfY, opt.SelfW, opt.SelfH = x0, y0, iw, ih
+		occ = b.board.OccupancyOutside(x0, y0, iw, ih)
 	}
-	occ := b.board.Occupancy()
 	area := b.tokenAreaLocked()
 	key := BuildKeyWeights(b.tgt)
 	p := BestTerrainPlacement(b.board, opt, key, area)
@@ -1061,7 +1065,7 @@ func (b *Bot) maybeResize() {
 	// The terrain around the current spot also bounds the picture: occupied or
 	// churning surroundings can only sustain a fraction of the token capacity.
 	if x0, y0, x1, y1, ok := b.tgt.ForegroundBounds(); ok {
-		occ := b.board.Occupancy()
+		occ := b.board.OccupancyOutside(x0, y0, x1-x0, y1-y0)
 		wx0, wy0, wx1, wy1 := terrainWindow(x0, y0, x1-x0, y1-y0, b.board.W, b.board.H)
 		terr := b.board.TerrainAt(wx0, wy0, wx1-wx0, wy1-wy0, occ)
 		if v := terr.Capacity(capacity); v < capacity {
@@ -1148,6 +1152,10 @@ func (b *Bot) ForceRelocate() bool {
 		CurrentY:     y0,
 		AvoidCurrent: true,
 		PrefNear:     true,
+		SelfX:        x0,
+		SelfY:        y0,
+		SelfW:        iw,
+		SelfH:        ih,
 	}
 	b.board.DecayHeat()
 	area := b.tokenAreaLocked()
@@ -1207,7 +1215,7 @@ func (b *Bot) ForceResize() bool {
 		return false
 	}
 	if x0, y0, x1, y1, ok := b.tgt.ForegroundBounds(); ok {
-		occ := b.board.Occupancy()
+		occ := b.board.OccupancyOutside(x0, y0, x1-x0, y1-y0)
 		wx0, wy0, wx1, wy1 := terrainWindow(x0, y0, x1-x0, y1-y0, b.board.W, b.board.H)
 		terr := b.board.TerrainAt(wx0, wy0, wx1-wx0, wy1-wy0, occ)
 		if v := terr.Capacity(capacity); v < capacity {

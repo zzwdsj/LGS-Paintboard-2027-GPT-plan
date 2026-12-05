@@ -122,6 +122,73 @@ func TestBestPlacementStaysNearWithMaxDist(t *testing.T) {
 	}
 }
 
+func TestPlacementWidensSearchPastMaxDist(t *testing.T) {
+	const w, h = 120, 120
+	b := NewBoard(w, h)
+	// The picture is larger than the allowed radius, so the bounded search
+	// cannot clear the current rectangle. The placement must widen the search
+	// rather than return an overlapping spot in the crowded area.
+	p := BestPlacement(b, PlacementOptions{
+		BoardW: w, BoardH: h, ImgW: 50, ImgH: 50,
+		Step: 10, Margin: 0, CurrentX: 10, CurrentY: 10,
+		AvoidCurrent: true, MaxDist: 20, PrefNear: true,
+	})
+	if rectOverlap(p.X, p.Y, 50, 50, 10, 10) {
+		t.Fatalf("placement (%d,%d) overlaps the current picture at (10,10)", p.X, p.Y)
+	}
+}
+
+func TestOccupancyOutsideCountsSamePaletteArt(t *testing.T) {
+	const w, h = 120, 120
+	black := RGBA(0, 0, 0)
+	b := NewBoard(w, h)
+	b.SetIgnoreColors([]uint32{black})
+	for y := 0; y < 60; y++ {
+		for x := 0; x < 60; x++ {
+			b.applyObs(uint32(y*w+x), black, 1)
+		}
+	}
+	// The block at the top-left sits inside our own rectangle: it is our picture.
+	self := b.TerrainAt(0, 0, 60, 60, b.OccupancyOutside(0, 0, 60, 60))
+	if self.Occupancy() != 0 {
+		t.Fatalf("own palette inside the rectangle counted as occupancy: %.2f", self.Occupancy())
+	}
+	// The same colours outside it belong to another player.
+	foreign := b.TerrainAt(0, 0, 60, 60, b.OccupancyOutside(60, 0, 60, 60))
+	if foreign.Occupancy() < 0.99 {
+		t.Fatalf("same-palette foreign occupancy = %.2f, want the block", foreign.Occupancy())
+	}
+	if occ := b.Occupancy()[0]; occ != 0 {
+		t.Fatalf("global occupancy = %d, want the palette ignored", occ)
+	}
+}
+
+func TestBestTerrainPlacementAvoidsSamePaletteArt(t *testing.T) {
+	const w, h = 120, 120
+	black := RGBA(0, 0, 0)
+	b := NewBoard(w, h)
+	b.SetIgnoreColors([]uint32{black})
+	for y := 0; y < 60; y++ {
+		for x := 0; x < 60; x++ {
+			b.applyObs(uint32(y*w+x), black, 1)
+		}
+	}
+	tgt := BuildTarget(16, 16, func(x, y int) (uint32, bool) {
+		return black, x >= 2 && x < 14 && y >= 2 && y < 14
+	})
+	key := BuildKeyWeights(tgt)
+	if key == nil {
+		t.Fatal("no key weights for a filled target")
+	}
+	p := BestTerrainPlacement(b, PlacementOptions{
+		BoardW: w, BoardH: h, ImgW: 12, ImgH: 12,
+		Step: 8, Margin: 0,
+	}, key, 400)
+	if p.X < 60 && p.Y < 60 {
+		t.Fatalf("placement (%d,%d) sits on same-coloured foreign art", p.X, p.Y)
+	}
+}
+
 func TestRulesRegimeAndCapacity(t *testing.T) {
 	test := &Rules{W: 1000, H: 600, C0Us: 1_000_000, KUs: 100_000, PublicDelayMs: 60_000}
 	if test.Strict() {

@@ -210,14 +210,36 @@ func (t Terrain) Capacity(tokenArea float64) float64 {
 // colour. White (the empty canvas) and our own palette do not count, so the
 // picture is judged against other players' work rather than the blank board.
 func (b *Board) Occupancy() []uint32 {
+	return b.occupancy(0, 0, 0, 0, true)
+}
+
+// OccupancyOutside is Occupancy that knows where our own picture sits: palette
+// pixels inside the rectangle are our work and count as empty, while the same
+// colours outside it were drawn by someone else and count as occupied. A global
+// ignore list would make every drawing that reuses our logo colours (black in
+// particular) look like an empty spot.
+func (b *Board) OccupancyOutside(x, y, w, h int) []uint32 {
+	return b.occupancy(x, y, w, h, false)
+}
+
+func (b *Board) occupancy(x, y, w, h int, globalIgnore bool) []uint32 {
 	occ := make([]uint32, len(b.heat))
 	for i, known := range b.known {
 		if !known {
 			continue
 		}
 		c := b.bel[i]
-		if c == canvasWhite || b.ignore[c] {
+		if c == canvasWhite {
 			continue
+		}
+		if b.ignore[c] {
+			if globalIgnore {
+				continue
+			}
+			px, py := i%b.W, i/b.W
+			if px >= x && px < x+w && py >= y && py < y+h {
+				continue
+			}
 		}
 		occ[b.heatIdx(uint32(i))]++
 	}
@@ -225,7 +247,8 @@ func (b *Board) Occupancy() []uint32 {
 }
 
 // TerrainAt summarizes the heat tiles overlapping a rectangle. occ is the tile
-// occupancy returned by Occupancy and may be nil while the board is unknown.
+// occupancy returned by Occupancy or OccupancyOutside and may be nil while the
+// board is unknown.
 func (b *Board) TerrainAt(x, y, w, h int, occ []uint32) Terrain {
 	var t Terrain
 	if w <= 0 || h <= 0 || b.heatW == 0 {

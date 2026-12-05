@@ -19,6 +19,12 @@ type PlacementOptions struct {
 	AvoidCurrent       bool // do not return a rectangle overlapping the current one
 	MaxDist            int  // >0: maximum Manhattan move from the current position
 	PrefNear           bool // break ties in favour of a nearer position
+
+	// SelfX/SelfY/SelfW/SelfH describe where our own picture sits. Palette
+	// colours inside it are our work and count as empty; the same colours
+	// outside it belong to other players and count as occupied. Leaving the
+	// width or height at zero counts every palette pixel as foreign.
+	SelfX, SelfY, SelfW, SelfH int
 }
 
 // KeyWeights is a coarse importance map over the target's foreground. Cells
@@ -164,9 +170,21 @@ func searchPlacement(opt PlacementOptions, score func(x, y int) float64) Placeme
 		}
 		return found
 	}
-	if !(opt.AvoidCurrent && consider(true)) {
-		consider(false)
+	if opt.AvoidCurrent && consider(true) {
+		return best
 	}
+	if opt.AvoidCurrent && opt.MaxDist > 0 {
+		// The picture is wider than the bounded radius, so no candidate inside
+		// it can clear the current rectangle. Widen the search instead of
+		// settling for a spot that overlaps the crowded one; a long walk is
+		// cheaper than rebuilding inside the same contested area.
+		opt.MaxDist = 0
+		if consider(true) {
+			return best
+		}
+	}
+	// The picture barely fits the board, so overlapping is the only option left.
+	consider(false)
 	return best
 }
 
@@ -188,7 +206,7 @@ func BestTerrainPlacement(b *Board, opt PlacementOptions, key *KeyWeights, token
 	if b == nil || key == nil || len(key.W) == 0 {
 		return BestPlacement(b, opt)
 	}
-	occ := b.Occupancy()
+	occ := b.OccupancyOutside(opt.SelfX, opt.SelfY, opt.SelfW, opt.SelfH)
 	return searchPlacement(opt, func(x, y int) float64 {
 		pressure := keyPressure(b, occ, key, x, y, opt.ImgW, opt.ImgH)
 		x0, y0, x1, y1 := terrainWindow(x, y, opt.ImgW, opt.ImgH, b.W, b.H)
