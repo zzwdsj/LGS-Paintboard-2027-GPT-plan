@@ -729,3 +729,47 @@ func TestBoardMeasuresRevertSpeed(t *testing.T) {
 		t.Fatalf("revert risk = %.3f, want > 0", risk)
 	}
 }
+
+// TestScoutSurveysContestedRegionFirst checks that the reserved scout token
+// probes a region flagged as contested before looking anywhere else.
+func TestScoutSurveysContestedRegionFirst(t *testing.T) {
+	const w, h = 30, 30
+	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
+	inFG := func(x, y int) bool { return x >= 4 && x < 26 && y >= 4 && y < 26 }
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, inFG(x, y) },
+		func(x, y int) (uint32, bool) { return bgCol, !inFG(x, y) },
+	)
+	b := NewBoard(w, h)
+	var toks []*Token
+	for i := 0; i < 16; i++ {
+		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	// Everything is already correct ...
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
+	}
+	// ... except one work region that an opponent keeps taking back.
+	const hot = 5
+	for _, p := range e.workPos[e.workStart[hot] : e.workStart[hot]+e.workN[hot]] {
+		b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 200)
+	}
+	e.workFast[hot] = true
+	var scout *Token
+	for _, tk := range toks {
+		if tk.Scout {
+			scout = tk
+		}
+	}
+	if scout == nil {
+		t.Fatal("no scout token was reserved")
+	}
+	pos, ok := e.choose(scout, 0)
+	if !ok {
+		t.Fatal("scout found nothing to survey")
+	}
+	if int(e.posWork[pos]) != hot {
+		t.Fatalf("scout picked region %d, want the contested region %d", e.posWork[pos], hot)
+	}
+}
