@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -273,6 +274,14 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	results := make([]claimResult, 0, len(cleaned))
 	for _, key := range cleaned {
+		if !setup.ValidAccessKey(key) {
+			results = append(results, claimResult{submitResult: submitResult{
+				Masked:  setup.MaskToken(key),
+				OK:      false,
+				Message: fmt.Sprintf("Access Key 格式不正确：应为 %d 位字母、数字、-、_、+ 或 /", setup.AccessKeyLen),
+			}})
+			continue
+		}
 		stored := s.store.AddKey(key, req.UID)
 		out := claimResult{Stored: stored}
 		secret, err := setup.ClaimTokenWithKey(s.server, req.UID, key)

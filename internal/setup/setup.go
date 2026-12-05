@@ -106,6 +106,30 @@ func ParseUUID(s string) ([16]byte, error) {
 	return out, nil
 }
 
+// AccessKeyLen is the length of a Luogu access key: 32 random bytes encoded as
+// unpadded Base64.
+const AccessKeyLen = 43
+
+// ValidAccessKey reports whether s has the shape of a Luogu access key:
+// exactly AccessKeyLen Base64 characters and nothing else. It is only a format
+// check; the key is authenticated when it is exchanged for a paint token, so
+// callers must not treat a valid-looking key as a valid credential.
+func ValidAccessKey(s string) bool {
+	if len(s) != AccessKeyLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case c == '-', c == '_', c == '+', c == '/':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // MaskToken shortens a raw token string for display in messages.
 func MaskToken(s string) string {
 	s = strings.ReplaceAll(strings.TrimSpace(s), "-", "")

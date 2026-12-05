@@ -229,8 +229,11 @@ func TestClaimWithAccessKey(t *testing.T) {
 	bot := pb.New(pb.Config{Server: "https://example.invalid", Target: tgt, Logger: logger})
 
 	spoken := tokenHex(0x7a)
+	goodKey := strings.Repeat("A", 43)
+	rejectedKey := strings.Repeat("B", 43)
 	var gotUID uint32
 	var gotKey string
+	calls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/paint-token" {
 			http.NotFound(w, r)
@@ -241,8 +244,9 @@ func TestClaimWithAccessKey(t *testing.T) {
 			AccessKey string `json:"access_key"`
 		}
 		json.NewDecoder(r.Body).Decode(&req)
+		calls++
 		gotUID, gotKey = req.UID, req.AccessKey
-		if req.AccessKey != "good-key" {
+		if req.AccessKey != goodKey {
 			w.WriteHeader(http.StatusForbidden)
 			io.WriteString(w, `{"error":"BAD_ACCESS_KEY"}`)
 			return
@@ -257,7 +261,7 @@ func TestClaimWithAccessKey(t *testing.T) {
 	}
 	h := srv.Handler()
 
-	w := do(t, h, "POST", "/api/claim", `{"uid":12345,"access_key":"good-key"}`)
+	w := do(t, h, "POST", "/api/claim", `{"uid":12345,"access_key":"`+goodKey+`"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("claim status = %d body=%s", w.Code, w.Body.String())
 	}
@@ -273,7 +277,7 @@ func TestClaimWithAccessKey(t *testing.T) {
 	if len(resp.Results) != 1 {
 		t.Fatalf("results = %+v", resp.Results)
 	}
-	if gotUID != 12345 || gotKey != "good-key" {
+	if gotUID != 12345 || gotKey != goodKey {
 		t.Fatalf("upstream saw uid=%d key=%q", gotUID, gotKey)
 	}
 	if !resp.Results[0].OK || resp.Results[0].Status != "queued" {
@@ -296,16 +300,50 @@ func TestClaimWithAccessKey(t *testing.T) {
 	if w := do(t, h, "POST", "/api/claim", `{"uid":1}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("missing key = %d", w.Code)
 	}
-	if w := do(t, h, "POST", "/api/claim", `{"access_key":"good-key"}`); w.Code != http.StatusBadRequest {
+	if w := do(t, h, "POST", "/api/claim", `{"access_key":"`+goodKey+`"}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("missing uid = %d", w.Code)
 	}
 	// An upstream rejection still keeps the key for a later re-claim.
-	w = do(t, h, "POST", "/api/claim", `{"uid":2,"access_key":"bad"}`)
+	w = do(t, h, "POST", "/api/claim", `{"uid":2,"access_key":"`+rejectedKey+`"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("bad key = %d body=%s", w.Code, w.Body.String())
 	}
 	if store.KeyCount() != 2 {
 		t.Fatalf("access keys = %d, want 2", store.KeyCount())
+	}
+
+	// A key that is not 43 Base64 characters is rejected locally: it never
+	// reaches the upstream and is not stored. The valid one in the same batch
+	// still goes through.
+	validKey := strings.Repeat("C", 43)
+	before := calls
+	w = do(t, h, "POST", "/api/claim",
+		`{"uid":3,"access_keys":["short-key","`+validKey+`"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("malformed batch = %d body=%s", w.Code, w.Body.String())
+	}
+	var malformed struct {
+		Results []struct {
+			submitResult
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &malformed); err != nil {
+		t.Fatal(err)
+	}
+	if len(malformed.Results) != 2 {
+		t.Fatalf("malformed results = %+v", malformed.Results)
+	}
+	if malformed.Results[0].OK || !strings.Contains(malformed.Results[0].Message, "格式") {
+		t.Fatalf("short key should be rejected locally: %+v", malformed.Results[0])
+	}
+	if !malformed.Results[1].OK {
+		t.Fatalf("valid key in batch should still be claimed: %+v", malformed.Results[1])
+	}
+	if calls != before+1 {
+		t.Fatalf("upstream calls = %d, want %d: malformed key must not be sent", calls, before+1)
+	}
+	if store.KeyCount() != 3 {
+		t.Fatalf("access keys = %d, want 3", store.KeyCount())
 	}
 
 	// A batch of keys is accepted and answered in order.
@@ -318,7 +356,7 @@ func TestClaimWithAccessKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	w = do(t, srv2.Handler(), "POST", "/api/claim",
-		`{"uid":9,"access_keys":["good-key","bad","good-key"]}`)
+		`{"uid":9,"access_keys":["`+goodKey+`","`+rejectedKey+`","`+goodKey+`"]}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("batch claim = %d body=%s", w.Code, w.Body.String())
 	}
@@ -395,7 +433,7 @@ func TestSubmitGatedByAccessMode(t *testing.T) {
 	if stats.AccessMode != "none" {
 		t.Fatalf("stats access_mode = %q, want none", stats.AccessMode)
 	}
-	w = do(t, h, "POST", "/api/claim", `{"uid":321,"access_key":"test-key"}`)
+	w = do(t, h, "POST", "/api/claim", `{"uid":321,"access_key":"`+strings.Repeat("D", 43)+`"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("claim in test phase = %d body=%s", w.Code, w.Body.String())
 	}

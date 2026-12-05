@@ -174,6 +174,7 @@ setInterval(loadStats, 5000);
 /* ---------- submit tokens / access keys ---------- */
 
 const TOKEN_RE = /^[0-9a-fA-F]{32}$/;
+const ACCESS_KEY_RE = /^[A-Za-z0-9_+/-]{43}$/;
 
 function isToken(s) {
   return TOKEN_RE.test(s.replace(/-/g, ""));
@@ -197,6 +198,14 @@ async function submitCredentials() {
       ok: false,
       message: "当前为测试阶段，只支持提交 Access Key",
     })));
+    return;
+  }
+  const badKeys = keys.filter((k) => !ACCESS_KEY_RE.test(k));
+  if (badKeys.length > 0) {
+    const bad = new Set(badKeys);
+    showResults(items.map((it) => bad.has(it)
+      ? { masked: "—", ok: false, message: "Access Key 格式不正确：应为 43 位字母、数字、-、_、+ 或 /" }
+      : { masked: "—", ok: false, message: "未提交：请先修正格式不正确的 Access Key" }));
     return;
   }
   if (keys.length > 0 && !/^\d+$/.test(uid)) {
