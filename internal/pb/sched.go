@@ -701,7 +701,7 @@ func (e *Engine) rebuildAid() {
 			frontier := []int{a.region}
 			got := 0
 			maxRing := aidMaxDepth - a.depth
-			for ring := 0; ring < maxRing && got < a.want && len(frontier) > 0; ring++ {
+			for ring := 0; ring < maxRing && got < a.want && len(frontier) > 0 && (!a.root || budget > 0); ring++ {
 				var next []int
 				for _, v := range frontier {
 					for _, u := range e.workAdj[v] {
