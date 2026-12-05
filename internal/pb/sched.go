@@ -171,22 +171,33 @@ type Engine struct {
 	workLoseSince []int64
 	workLoseAt    []int64
 
-	// paintAt is the local time of our last accepted paint per foreground
-	// position. When the pixel is seen wrong again, the elapsed time is the
-	// "changed back" latency: a short one means somebody is fighting us there.
-	paintAt  []int64
-	regRev   []float64 // per tile: decayed EMA of 1/latency (per second)
-	regRevN  []int     // per tile: revert samples
-	regRevAt []int64   // per tile: last revert time
-	regFast  []bool    // per tile: losses come back too quickly to keep up
+	// Duty tracking for foreground pixels we actually painted: how long each
+	// one spends showing the target colour versus anything else, over a decaying
+	// window. A pixel only counts as lost when the first is clearly shorter than
+	// the second, so a busy pixel that we still hold is not mistaken for a
+	// fight.
+	dutyGood  []float64 // decayed nanoseconds spent showing the target colour
+	dutyBad   []float64 // decayed nanoseconds spent showing another colour
+	dutyMatch []bool    // last sampled state
+	dutyAt    []int64   // last sample time
 }
 
-// Inversion thresholds. A tile that gets changed back within revertWindow is
-// being fought over; a token crew is pulled there from its neighbours.
+// The contest signal is a duty cycle, not a count: a pixel is judged lost when
+// the time it spends in the target colour is clearly shorter than the time it
+// spends in somebody else's. Both times decay, so a pixel that stops being
+// fought over stops counting as lost.
 const (
-	engineRevertHalfLife = 3 * time.Minute
-	revertWindow         = 30 * time.Second
-	revertMinN           = 2
+	// dutyHalfLife is the window over which painted time is weighed.
+	dutyHalfLife = 2 * time.Minute
+	// dutyLoseRatio is target-time / other-time below which a pixel counts as
+	// lost: 0.5 means it spends at least twice as long wrong as right.
+	dutyLoseRatio = 0.5
+	// dutyMinBad keeps a fresh pixel from being judged lost after one wrong
+	// sample.
+	dutyMinBad = 5 * time.Second
+	// dutyMaxStep clamps one sampling gap, so a pause or a reconnect does not
+	// dump minutes of unknown state onto one side.
+	dutyMaxStep = 10 * time.Second
 	// aidMaxDepth bounds how far the search for a free neighbour token goes,
 	// so a region surrounded by busy ones still finds help a few rings out.
 	aidMaxDepth = 3
@@ -204,7 +215,10 @@ func NewEngine(t *Target, b *Board, tokens []*Token, rules *Rules) *Engine {
 	e := &Engine{T: t, B: b, Tokens: tokens, Rules: rules}
 	e.pendingUntil = make([]uint64, t.W*t.H)
 	e.attempted = make([]bool, len(t.Idx))
-	e.paintAt = make([]int64, len(t.Idx))
+	e.dutyGood = make([]float64, len(t.Idx))
+	e.dutyBad = make([]float64, len(t.Idx))
+	e.dutyMatch = make([]bool, len(t.Idx))
+	e.dutyAt = make([]int64, len(t.Idx))
 	e.fgTokens = len(tokens)
 	e.lastN = len(tokens)
 	e.buildRegions()
@@ -225,7 +239,6 @@ func (e *Engine) buildRegions() {
 	e.workStart, e.workN, e.workPos, e.posWork = nil, nil, nil, nil
 	e.workLine, e.workAdj, e.workFast, e.workLost = nil, nil, nil, nil
 	e.workLoseSince, e.workLoseAt = nil, nil
-	e.regRev, e.regRevN, e.regRevAt, e.regFast = nil, nil, nil, nil
 	fgN := e.T.ForegroundCount()
 	if fgN == 0 {
 		return
@@ -310,10 +323,6 @@ func (e *Engine) buildRegions() {
 	})
 	// The tile grid above scores damage. Tokens work on the six-line partition
 	// instead, so that every token owns one compact stroke area.
-	e.regRev = make([]float64, len(e.regN))
-	e.regRevN = make([]int, len(e.regN))
-	e.regRevAt = make([]int64, len(e.regN))
-	e.regFast = make([]bool, len(e.regN))
 	e.partitionLines(fgN, x0, y0, x1, y1)
 }
 
@@ -505,6 +514,7 @@ func regionDamaged(n, bad int) bool {
 // compact Hilbert order instead of everyone rushing to one tile.
 func (e *Engine) refreshDamage() {
 	now := time.Now().UnixNano()
+	e.sampleDuty(now)
 	totalPx, totalW := 0, 0
 	for r, n := range e.regN {
 		totalPx += n
@@ -521,11 +531,6 @@ func (e *Engine) refreshDamage() {
 			missing++
 			if e.attempted[pos] {
 				overrun++
-				// A pixel we painted that is wrong again is a "changed back"
-				// event; how long it survived is the contest signal.
-				if e.paintAt[pos] > 0 {
-					e.noteRevert(pos, now)
-				}
 			}
 		}
 		e.regBad[r] = overrun
@@ -534,7 +539,6 @@ func (e *Engine) refreshDamage() {
 			damagedW += e.regW[r]
 		}
 	}
-	e.updateContest(now)
 	e.refreshWorkFast(now)
 	e.rebuildAid()
 	if totalPx == 0 || totalW == 0 {
@@ -551,64 +555,61 @@ func (e *Engine) refreshDamage() {
 	e.score = score
 }
 
-// noteRevert records one "changed back" event: the pixel was accepted at
-// paintAt[pos] and is wrong again at now. The latency feeds a per-tile EMA of
-// 1/latency, so a tile that is reverted quickly scores high. Each paint counts
-// once; the timestamp is cleared until we paint that pixel again.
-func (e *Engine) noteRevert(pos int, now int64) {
-	t := e.paintAt[pos]
-	if t <= 0 {
-		return
+// sampleDuty credits the time since the previous sample to the colour each
+// painted foreground pixel has been showing. A pixel we never painted is
+// ignored: before the first stroke "wrong" just means untouched canvas. Both
+// totals decay, so old fights fade out of the judgement.
+func (e *Engine) sampleDuty(now int64) {
+	fgN := e.T.ForegroundCount()
+	if fgN > len(e.dutyAt) {
+		fgN = len(e.dutyAt)
 	}
-	e.paintAt[pos] = 0
-	if pos < 0 || pos >= len(e.posReg) {
-		return
-	}
-	r := int(e.posReg[pos])
-	if r < 0 || r >= len(e.regRev) {
-		return
-	}
-	dt := now - t
-	if dt < 0 {
-		dt = 0
-	}
-	sec := float64(dt) / float64(time.Second)
-	if sec < 1 {
-		sec = 1 // ignore same-tick noise and cap the speed at 1/s
-	}
-	sp := 1 / sec
-	if e.regRevN[r] == 0 {
-		e.regRev[r] = sp
-	} else {
-		e.regRev[r] = 0.6*e.regRev[r] + 0.4*sp
-	}
-	e.regRevN[r]++
-	e.regRevAt[r] = now
-}
-
-// updateContest decays the revert speed and marks the tiles that come back too
-// fast to keep. It deliberately looks at the latency, not at how many changes
-// happened: a busy tile that stays painted is not contested.
-func (e *Engine) updateContest(now int64) {
-	threshold := 1 / float64(revertWindow/time.Second)
-	for r := range e.regRev {
-		if e.regRevN[r] == 0 {
-			e.regFast[r] = false
+	for pos := 0; pos < fgN; pos++ {
+		if !e.attempted[pos] {
 			continue
 		}
-		if dt := now - e.regRevAt[r]; dt > 0 {
-			e.regRev[r] *= math.Exp2(-float64(dt) / float64(engineRevertHalfLife))
-			e.regRevAt[r] = now
+		cur := !e.needsPixel(pos)
+		at := e.dutyAt[pos]
+		if at == 0 {
+			e.dutyAt[pos], e.dutyMatch[pos] = now, cur
+			continue
 		}
-		e.regFast[r] = e.regRevN[r] >= revertMinN && e.regRev[r] >= threshold
+		dt := now - at
+		if dt <= 0 {
+			continue
+		}
+		if dt > int64(dutyMaxStep) {
+			dt = int64(dutyMaxStep)
+		}
+		f := math.Exp2(-float64(dt) / float64(dutyHalfLife))
+		e.dutyGood[pos] *= f
+		e.dutyBad[pos] *= f
+		if e.dutyMatch[pos] {
+			e.dutyGood[pos] += float64(dt)
+		} else {
+			e.dutyBad[pos] += float64(dt)
+		}
+		e.dutyAt[pos] = now
+		e.dutyMatch[pos] = cur
 	}
 }
 
-// refreshWorkFast marks the work regions that contain at least one fast tile.
-// workLost counts the pixels we painted there that are wrong again, so aid only
-// follows an actual loss instead of a whole tile that merely overlaps a fight.
-// It also times how long each region has been losing, which is what relocation
-// uses to tell a sustained fight from a single survey.
+// pxLost reports whether a pixel we painted is losing its fight: it is wrong
+// right now and has spent clearly more time in somebody else's colour than in
+// the target colour. A pixel that is touched often but still held most of the
+// time is not lost.
+func (e *Engine) pxLost(pos int) bool {
+	if pos < 0 || pos >= len(e.dutyBad) || !e.attempted[pos] || !e.needsPixel(pos) {
+		return false
+	}
+	return e.dutyBad[pos] >= float64(dutyMinBad) && e.dutyGood[pos] < dutyLoseRatio*e.dutyBad[pos]
+}
+
+// refreshWorkFast marks the work regions that contain pixels losing their duty
+// fight. workLost counts those pixels, so aid only follows an actual loss
+// instead of a whole tile that merely overlaps a fight. It also times how long
+// each region has been losing, which is what relocation uses to tell a
+// sustained fight from a single survey.
 func (e *Engine) refreshWorkFast(now int64) {
 	for r := range e.workFast {
 		e.workFast[r] = false
@@ -628,11 +629,9 @@ func (e *Engine) refreshWorkFast(now int64) {
 		if r < 0 || r >= len(e.workFast) {
 			continue
 		}
-		if e.regFast[int(e.posReg[pos])] {
+		if e.pxLost(pos) {
 			e.workFast[r] = true
-			if e.attempted[pos] && e.needsPixel(pos) {
-				e.workLost[r]++
-			}
+			e.workLost[r]++
 		}
 	}
 	for r := range e.workFast {
@@ -1221,7 +1220,10 @@ func (e *Engine) SetTarget(t *Target) {
 	e.T = t
 	e.pendingUntil = make([]uint64, t.W*t.H)
 	e.attempted = make([]bool, len(t.Idx))
-	e.paintAt = make([]int64, len(t.Idx))
+	e.dutyGood = make([]float64, len(t.Idx))
+	e.dutyBad = make([]float64, len(t.Idx))
+	e.dutyMatch = make([]bool, len(t.Idx))
+	e.dutyAt = make([]int64, len(t.Idx))
 	e.fgTokens = len(e.Tokens)
 	e.lastN = len(e.Tokens)
 	e.buildRegions()
@@ -1314,7 +1316,6 @@ func (e *Engine) ObserveSonar(t *Tick) {
 	}
 	fgN := e.T.PhaseEnd
 	off := DiamondOffsets(t.R)
-	now := time.Now().UnixNano()
 	for _, s := range t.Sonars {
 		cx, cy := int(s.Center)%e.T.W, int(s.Center)/e.T.W
 		for j, d := range off {
@@ -1341,11 +1342,6 @@ func (e *Engine) ObserveSonar(t *Tick) {
 			cur, known := e.B.Belief(idx)
 			if !known || cur != want {
 				continue // currently wrong, not an overwrite of our work
-			}
-			if col != want && pos < fgN {
-				// The sonar is our freshest evidence: the pixel we painted is
-				// already gone, so record how long it survived.
-				e.noteRevert(pos, now)
 			}
 			e.B.noteLive(idx, col == want)
 		}
@@ -1647,7 +1643,6 @@ func (e *Engine) OnResult(tk *Token, idx uint32, status uint8, value uint32, now
 		if e.T != nil {
 			if pos := int(e.T.Pos[idx]); pos >= 0 && pos < len(e.attempted) {
 				e.attempted[pos] = true
-				e.paintAt[pos] = time.Now().UnixNano()
 			}
 		}
 	case StatusCooling:

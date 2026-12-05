@@ -664,10 +664,42 @@ func TestSixLinesAndWorkRegionsCoverForeground(t *testing.T) {
 	}
 }
 
-// TestFastRevertPullsNeighbourHelp checks that a region whose pixels are
-// changed back within a second is flagged contested and that a token from a
+// seedFight drives the duty sampler for one work region: its pixels first hold
+// the target colour for hold, then show somebody else's colour for wrongFor.
+// Explicit timestamps keep the test from waiting real minutes.
+func seedFight(e *Engine, b *Board, region int, wrong uint32, hold, wrongFor time.Duration, base int64) int64 {
+	pixels := e.workPos[e.workStart[region] : e.workStart[region]+e.workN[region]]
+	for _, p := range pixels {
+		e.attempted[int(p)] = true
+	}
+	e.sampleDuty(base)
+	// Sample every few seconds, like the engine does in production, so no single
+	// gap is clamped by dutyMaxStep and the ratios reflect real elapsed time.
+	cur := base
+	advanceTo := func(to int64) {
+		for cur < to {
+			next := cur + int64(5*time.Second)
+			if next > to {
+				next = to
+			}
+			cur = next
+			e.sampleDuty(cur)
+		}
+	}
+	advanceTo(base + int64(hold))
+	for _, p := range pixels {
+		b.applyObs(e.T.Idx[p], wrong, 200)
+	}
+	end := base + int64(hold+wrongFor)
+	advanceTo(end)
+	return end
+}
+
+// TestSustainedLossPullsNeighbourHelp checks the contest rule: a region counts
+// as lost when the time its pixels spend in the target colour is clearly
+// shorter than the time they spend in somebody else's, and a token from a
 // neighbouring, quiet region is pulled into it.
-func TestFastRevertPullsNeighbourHelp(t *testing.T) {
+func TestSustainedLossPullsNeighbourHelp(t *testing.T) {
 	const w, h = 30, 30
 	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
 	inFG := func(x, y int) bool { return x >= 4 && x < 26 && y >= 4 && y < 26 }
@@ -681,24 +713,20 @@ func TestFastRevertPullsNeighbourHelp(t *testing.T) {
 		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
 	}
 	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
-	fgN := tgt.PhaseEnd
-	for pos := 0; pos < fgN; pos++ {
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
 		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
 	}
-	start, n := e.workStart[0], e.workN[0]
-	if n < 2 {
+	if n := e.workN[0]; n < 2 {
 		t.Fatalf("region 0 only has %d pixels", n)
 	}
-	now := time.Now().UnixNano()
-	for _, p := range e.workPos[start : start+n] {
-		pos := int(p)
-		b.applyObs(tgt.Idx[pos], RGBA(9, 9, 9), 200)
-		e.attempted[pos] = true
-		e.paintAt[pos] = now - int64(time.Second)
-	}
-	e.refreshDamage()
+	// Ten seconds in our colour, then forty in somebody else's: the region is
+	// losing the fight, not merely being touched.
+	base := time.Now().UnixNano()
+	end := seedFight(e, b, 0, RGBA(9, 9, 9), 10*time.Second, 40*time.Second, base)
+	e.refreshWorkFast(end)
+	e.rebuildAid()
 	if !e.workFast[0] {
-		t.Fatalf("region 0 not marked contested: revN=%v rev=%v", e.regRevN, e.regRev)
+		t.Fatal("region 0 not marked contested after spending twice as long in the wrong colour")
 	}
 	owner := -1
 	for i, tk := range toks {
@@ -856,11 +884,11 @@ func TestRealLogoSixLinesStayBalanced(t *testing.T) {
 	t.Logf("real logo: line pixels %v, regions %v", sizes, perLine)
 }
 
-// TestLatencyDrivesContestedRegion exercises the whole contest path with the
-// real clock: pixels we painted five seconds ago are wrong again, so the tile
-// must be flagged by their *latency* (not by how many changes happened) and a
-// neighbouring token must be pulled into the region.
-func TestLatencyDrivesContestedRegion(t *testing.T) {
+// TestDutyRatioDrivesContestedRegion checks the whole contest path: the region
+// only counts as lost while its pixels spend clearly more time in somebody
+// else's colour than in the target colour, and a neighbouring token is pulled
+// in.
+func TestDutyRatioDrivesContestedRegion(t *testing.T) {
 	const w, h = 30, 30
 	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
 	inFG := func(x, y int) bool { return x >= 4 && x < 26 && y >= 4 && y < 26 }
@@ -881,18 +909,12 @@ func TestLatencyDrivesContestedRegion(t *testing.T) {
 	if n := e.workN[hot]; n < 8 {
 		t.Fatalf("hot region has %d px, need at least 8", n)
 	}
-	// Eight pixels we accepted five seconds ago are already taken back. Eight
-	// spread over a compact region always put at least two in one tile.
-	painted := time.Now().Add(-5 * time.Second).UnixNano()
-	for k := 0; k < 8; k++ {
-		p := e.workPos[e.workStart[hot]+k]
-		b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 200)
-		e.attempted[p] = true
-		e.paintAt[p] = painted
-	}
-	e.refreshDamage()
+	base := time.Now().UnixNano()
+	end := seedFight(e, b, hot, RGBA(9, 9, 9), 10*time.Second, 40*time.Second, base)
+	e.refreshWorkFast(end)
+	e.rebuildAid()
 	if !e.workFast[hot] {
-		t.Fatalf("region %d was not flagged contested after a 5 s revert", hot)
+		t.Fatalf("region %d was not flagged contested after losing the duty cycle", hot)
 	}
 	donors := 0
 	for _, tk := range toks {
@@ -902,6 +924,44 @@ func TestLatencyDrivesContestedRegion(t *testing.T) {
 	}
 	if donors != aidPerRegion {
 		t.Fatalf("got %d donors for the contested region, want %d", donors, aidPerRegion)
+	}
+}
+
+// TestDutyRatioDecidesContest pins the judgement itself: a pixel that is
+// touched quickly but still holds the target colour most of the time is not
+// lost, while one that spends most of the window in another colour is.
+func TestDutyRatioDecidesContest(t *testing.T) {
+	const w, h = 12, 12
+	fgCol := RGBA(1, 2, 3)
+	tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) { return fgCol, true })
+	b := NewBoard(w, h)
+	var toks []*Token
+	for i := 0; i < 4; i++ {
+		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	held, fought := 0, 1
+	wrong := RGBA(9, 9, 9)
+	for _, p := range []int{held, fought} {
+		b.applyObs(tgt.Idx[p], fgCol, 100)
+		e.attempted[p] = true
+	}
+	base := time.Now().UnixNano()
+	e.sampleDuty(base)
+	// Both are taken back briefly ...
+	for _, p := range []int{held, fought} {
+		b.applyObs(tgt.Idx[p], wrong, 200)
+	}
+	e.sampleDuty(base + int64(5*time.Second))
+	// ... but only one of them is taken back again and again.
+	b.applyObs(tgt.Idx[held], fgCol, 300)
+	e.sampleDuty(base + int64(15*time.Second))
+	e.sampleDuty(base + int64(45*time.Second))
+	if e.pxLost(held) {
+		t.Fatal("a pixel that was touched once but held afterwards counts as lost")
+	}
+	if !e.pxLost(fought) {
+		t.Fatal("a pixel that spends most of the window in the wrong colour does not count as lost")
 	}
 }
 
@@ -930,14 +990,10 @@ func TestContestedHotspotCascadesToNeighbourRegions(t *testing.T) {
 	if len(e.workAdj[hot]) == 0 {
 		t.Fatalf("region %d has no neighbours", hot)
 	}
-	// Pixels we painted five seconds ago are wrong again: the hotspot is real.
-	painted := time.Now().Add(-5 * time.Second).UnixNano()
-	for k := 0; k < 8; k++ {
-		p := e.workPos[e.workStart[hot]+k]
-		b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 200)
-		e.attempted[p] = true
-		e.paintAt[p] = painted
-	}
+	// The hotspot spends ten seconds in our colour and then forty in an
+	// opponent's: a real, sustained loss.
+	base := time.Now().UnixNano()
+	end := seedFight(e, b, hot, RGBA(9, 9, 9), 10*time.Second, 40*time.Second, base)
 	// Every surrounding region still has unpainted pixels of its own, exactly
 	// like the board during the first sweep: help must come anyway, and the
 	// holes it leaves must be refilled outward.
@@ -945,7 +1001,8 @@ func TestContestedHotspotCascadesToNeighbourRegions(t *testing.T) {
 		p := e.workPos[e.workStart[u]]
 		b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 300)
 	}
-	e.refreshDamage()
+	e.refreshWorkFast(end)
+	e.rebuildAid()
 	if !e.workFast[hot] || e.workLost[hot] == 0 {
 		t.Fatalf("hotspot not measured: fast=%v lost=%d", e.workFast[hot], e.workLost[hot])
 	}
@@ -994,17 +1051,14 @@ func TestOneFightDoesNotStarveTheNext(t *testing.T) {
 		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
 	}
 	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
-	painted := time.Now().Add(-5 * time.Second).UnixNano()
 	fights := []int{2, len(e.workN) - 3}
+	base := time.Now().UnixNano()
+	var end int64
 	for _, f := range fights {
-		for k := 0; k < 10 && k < e.workN[f]; k++ {
-			p := e.workPos[e.workStart[f]+k]
-			b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 200)
-			e.attempted[p] = true
-			e.paintAt[p] = painted
-		}
+		end = seedFight(e, b, f, RGBA(9, 9, 9), 10*time.Second, 40*time.Second, base)
 	}
-	e.refreshDamage()
+	e.refreshWorkFast(end)
+	e.rebuildAid()
 	perFight := make(map[int]int)
 	for _, tk := range toks {
 		if tk.AidRegion >= 0 {
@@ -1041,17 +1095,24 @@ func TestLongLosingNeedsSustainedFight(t *testing.T) {
 	if len(e.workN) == 0 {
 		t.Fatal("no work regions")
 	}
-	// Every region loses every pixel it painted, one second after painting.
-	painted := time.Now().Add(-time.Second).UnixNano()
-	for r := range e.workN {
-		for _, p := range e.workPos[e.workStart[r] : e.workStart[r]+e.workN[r]] {
-			pos := int(p)
-			b.applyObs(tgt.Idx[pos], RGBA(9, 9, 9), 200)
-			e.attempted[pos] = true
-			e.paintAt[pos] = painted
-		}
+	base := time.Now().UnixNano()
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
+		e.attempted[pos] = true
 	}
-	e.refreshDamage()
+	// A three-second blip is not a fight yet.
+	e.sampleDuty(base)
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		b.applyObs(tgt.Idx[pos], RGBA(9, 9, 9), 200)
+	}
+	e.sampleDuty(base + int64(3*time.Second))
+	if e.pxLost(int(e.workPos[e.workStart[0]])) {
+		t.Fatal("a three-second blip already counts as a lost pixel")
+	}
+	// Keep the wrong colour: after a minute every pixel has lost its duty cycle.
+	end := base + int64(63*time.Second)
+	e.sampleDuty(end)
+	e.refreshWorkFast(end)
 	if losing, _ := e.LongLosingRegions(relocateLoseFor); losing != 0 {
 		t.Fatalf("a fresh fight reports %d long-losing regions, want 0", losing)
 	}
@@ -1060,7 +1121,7 @@ func TestLongLosingNeedsSustainedFight(t *testing.T) {
 	for r := range e.workLoseSince {
 		if e.workLoseSince[r] != 0 {
 			e.workLoseSince[r] = old
-			e.workLoseAt[r] = time.Now().UnixNano()
+			e.workLoseAt[r] = end
 		}
 	}
 	if losing, total := e.LongLosingRegions(relocateLoseFor); losing != total || total != len(e.workN) {
@@ -1070,12 +1131,13 @@ func TestLongLosingNeedsSustainedFight(t *testing.T) {
 	for pos := 0; pos < tgt.PhaseEnd; pos++ {
 		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 300)
 	}
-	e.refreshDamage()
+	e.sampleDuty(end + int64(10*time.Second))
+	e.refreshWorkFast(end + int64(10*time.Second))
 	if losing, _ := e.LongLosingRegions(relocateLoseFor); losing != len(e.workN) {
 		t.Fatalf("a lull reset the fight too early: %d long-losing regions", losing)
 	}
 	// ... while a full grace period without losses ends it.
-	e.refreshWorkFast(time.Now().Add(loseGrace + time.Second).UnixNano())
+	e.refreshWorkFast(end + int64(10*time.Second+loseGrace+time.Second))
 	if losing, _ := e.LongLosingRegions(relocateLoseFor); losing != 0 {
 		t.Fatalf("a quiet region still counts as losing: %d regions", losing)
 	}
