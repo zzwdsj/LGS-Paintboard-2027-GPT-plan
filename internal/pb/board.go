@@ -1,8 +1,10 @@
 package pb
 
 import (
+	"math"
 	"math/bits"
 	"sort"
+	"time"
 )
 
 // Board tracks the public picture plus the freshest observation of every pixel.
@@ -12,9 +14,19 @@ import (
 // Because tick numbers only grow, applying an observation only when its tick is
 // not older than the stored one deduplicates stale data from the delayed public
 // stream.
-// heatTile is the side of one heat-map cell. Heat is aggregated per tile so a
-// single noisy pixel cannot dominate a placement decision.
+// heatTile is the side of one heat-map cell. Repaint activity is aggregated per
+// tile so a single noisy pixel cannot dominate a placement decision.
 const heatTile = 20
+
+// activityHalfLife is how quickly a tile's repaint counter forgets old changes.
+// Placement follows the current activity, so a region that was busy long ago
+// but has been quiet since must look quiet again.
+const activityHalfLife = 5 * time.Minute
+
+// activitySaturation normalizes a tile's activity into [0,1). A tile repainted
+// once per pixel within a half-life is already at ~63%, so heavy hotspots
+// saturate instead of dominating the averaged score.
+const activitySaturation = float64(heatTile * heatTile)
 
 // canvasWhite is the colour of an empty canvas. White pixels never count as
 // occupied terrain because drawing white on white changes nothing.
@@ -32,14 +44,18 @@ type Board struct {
 	belTick []uint64
 	known   []bool
 
-	// heat counts canvas changes that are not ours: public increments and
-	// snapshot diffs whose new colour is outside our target palette.
-	heat    []uint32
+	// act counts canvas changes that are not ours, per heat tile, and decays with
+	// activityHalfLife. actN is the last bump time in nanoseconds. Occupancy is
+	// deliberately not stored here: a long-finished picture is still occupied
+	// but no longer repainted, and placement should prefer exactly that.
+	act     []float64
+	actN    []int64
 	heatW   int
 	heatH   int
 	ignore  map[uint32]bool
 	liveBad []uint32 // sonar saw a previously-correct pixel overwritten
 	liveOK  []uint32 // sonar confirmed a previously-correct pixel
+	seen    bool     // first snapshot was taken as the baseline, not as activity
 }
 
 // NewBoard creates an empty board of the given size.
@@ -54,7 +70,8 @@ func NewBoard(w, h int) *Board {
 	b.known = make([]bool, n)
 	b.heatW = (w + heatTile - 1) / heatTile
 	b.heatH = (h + heatTile - 1) / heatTile
-	b.heat = make([]uint32, b.heatW*b.heatH)
+	b.act = make([]float64, b.heatW*b.heatH)
+	b.actN = make([]int64, b.heatW*b.heatH)
 	b.liveBad = make([]uint32, b.heatW*b.heatH)
 	b.liveOK = make([]uint32, b.heatW*b.heatH)
 	return b
@@ -76,12 +93,34 @@ func (b *Board) heatIdx(idx uint32) int {
 	return (y/heatTile)*b.heatW + x/heatTile
 }
 
-// bumpHeat records one foreign canvas change at idx.
+// bumpHeat records one foreign canvas change at idx. The per-tile counter
+// decays first, so a burst of changes after a long quiet period starts from the
+// residual activity rather than from the old total.
 func (b *Board) bumpHeat(idx uint32, col uint32) {
-	if len(b.heat) == 0 || b.ignore[col] {
+	if len(b.act) == 0 || b.ignore[col] {
 		return
 	}
-	b.heat[b.heatIdx(idx)]++
+	i := b.heatIdx(idx)
+	now := time.Now().UnixNano()
+	b.act[i] = b.activityAt(i, now) + 1
+	b.actN[i] = now
+}
+
+// activityAt returns the time-decayed repaint counter of a heat tile at now.
+// The counter halves every activityHalfLife.
+func (b *Board) activityAt(i int, now int64) float64 {
+	if i < 0 || i >= len(b.act) {
+		return 0
+	}
+	v := b.act[i]
+	if v == 0 {
+		return 0
+	}
+	dt := now - b.actN[i]
+	if dt <= 0 {
+		return v
+	}
+	return v * math.Exp2(-float64(dt)/float64(activityHalfLife))
 }
 
 // noteLive records one sonar observation of a pixel that we believed correct.
@@ -97,9 +136,9 @@ func (b *Board) noteLive(idx uint32, ok bool) {
 	}
 }
 
-// RegionScore sums canvas heat, token-observed overwrites and confirmations
-// over a rectangle. heat is the "directly fetched canvas" signal; bad and ok
-// come from live token sonar surveys.
+// RegionScore sums the decayed repaint activity, token-observed overwrites and
+// confirmations over a rectangle. heat is the "directly fetched canvas" signal;
+// bad and ok come from live token sonar surveys.
 func (b *Board) RegionScore(x, y, w, h int) (heat, bad, ok uint64) {
 	if w <= 0 || h <= 0 || b.heatW == 0 {
 		return 0, 0, 0
@@ -118,10 +157,11 @@ func (b *Board) RegionScore(x, y, w, h int) (heat, bad, ok uint64) {
 	if ty1 >= b.heatH {
 		ty1 = b.heatH - 1
 	}
+	now := time.Now().UnixNano()
 	for ty := ty0; ty <= ty1; ty++ {
 		for tx := tx0; tx <= tx1; tx++ {
 			i := ty*b.heatW + tx
-			heat += uint64(b.heat[i])
+			heat += uint64(math.Round(b.activityAt(i, now)))
 			bad += uint64(b.liveBad[i])
 			ok += uint64(b.liveOK[i])
 		}
@@ -129,11 +169,43 @@ func (b *Board) RegionScore(x, y, w, h int) (heat, bad, ok uint64) {
 	return heat, bad, ok
 }
 
-// DecayHeat ages the canvas heat map so placement follows recent churn.
-func (b *Board) DecayHeat() {
-	for i := range b.heat {
-		b.heat[i] /= 2
+// RepaintRisk is the mean, over the heat tiles covering a rectangle, of a
+// saturating function of their decayed repaint activity. It answers "how often
+// is this area actually being repainted right now", which is the signal that
+// matters for choosing a spot: a crowded but stable area is safe, while an
+// empty area that other players keep painting is not.
+func (b *Board) RepaintRisk(x, y, w, h int) float64 {
+	if w <= 0 || h <= 0 || b.heatW == 0 || len(b.act) == 0 {
+		return 0
 	}
+	tx0, tx1 := x/heatTile, (x+w-1)/heatTile
+	ty0, ty1 := y/heatTile, (y+h-1)/heatTile
+	if tx0 < 0 {
+		tx0 = 0
+	}
+	if ty0 < 0 {
+		ty0 = 0
+	}
+	if tx1 >= b.heatW {
+		tx1 = b.heatW - 1
+	}
+	if ty1 >= b.heatH {
+		ty1 = b.heatH - 1
+	}
+	now := time.Now().UnixNano()
+	var sum float64
+	n := 0
+	for ty := ty0; ty <= ty1; ty++ {
+		for tx := tx0; tx <= tx1; tx++ {
+			a := b.activityAt(ty*b.heatW+tx, now)
+			sum += 1 - math.Exp(-a/activitySaturation)
+			n++
+		}
+	}
+	if n == 0 {
+		return 0
+	}
+	return sum / float64(n)
 }
 
 // ResetLive clears the token survey counters after a relocation.
@@ -141,69 +213,6 @@ func (b *Board) ResetLive() {
 	for i := range b.liveBad {
 		b.liveBad[i], b.liveOK[i] = 0, 0
 	}
-}
-
-// Terrain summarizes foreign activity in a board window. Tiles is the number of
-// heat-map cells covered; their pixel area is Tiles*heatTile².
-type Terrain struct {
-	Heat  uint64 // aggregated foreign canvas changes
-	Bad   uint64 // sonar overwrites of our correct pixels
-	Occ   uint64 // known pixels drawn in a foreign colour
-	Tiles uint64
-}
-
-// Pixels is the pixel area represented by the covered heat tiles.
-func (t Terrain) Pixels() float64 {
-	return float64(t.Tiles) * heatTile * heatTile
-}
-
-// Occupancy is the share of the window already taken by foreign artwork.
-func (t Terrain) Occupancy() float64 {
-	p := t.Pixels()
-	if p <= 0 {
-		return 0
-	}
-	return float64(t.Occ) / p
-}
-
-// Churn is how many foreign changes (and sonar overwrites) happened per pixel.
-func (t Terrain) Churn() float64 {
-	p := t.Pixels()
-	if p <= 0 {
-		return 0
-	}
-	return (float64(t.Heat) + 4*float64(t.Bad)) / p
-}
-
-// FreeFraction is the share of the window that is neither occupied by foreign
-// colours nor churning. Churn makes the remaining free area harder to hold, so
-// it discounts the free share as well.
-func (t Terrain) FreeFraction() float64 {
-	p := t.Pixels()
-	if p <= 0 {
-		return 0
-	}
-	free := p - float64(t.Occ)
-	if free < 0 {
-		free = 0
-	}
-	return (free / p) / (1 + t.Churn())
-}
-
-// Capacity maps a token-only area onto this terrain. Crowded or churning
-// terrain sustains only a fraction of what the tokens alone could hold.
-func (t Terrain) Capacity(tokenArea float64) float64 {
-	if tokenArea <= 0 {
-		return 0
-	}
-	f := t.FreeFraction()
-	if f < 0.25 {
-		f = 0.25
-	}
-	if f > 1 {
-		f = 1
-	}
-	return tokenArea * f
 }
 
 // Occupancy counts, per heat tile, the known pixels painted in a foreign
@@ -223,7 +232,7 @@ func (b *Board) OccupancyOutside(x, y, w, h int) []uint32 {
 }
 
 func (b *Board) occupancy(x, y, w, h int, globalIgnore bool) []uint32 {
-	occ := make([]uint32, len(b.heat))
+	occ := make([]uint32, b.heatW*b.heatH)
 	for i, known := range b.known {
 		if !known {
 			continue
@@ -246,42 +255,6 @@ func (b *Board) occupancy(x, y, w, h int, globalIgnore bool) []uint32 {
 	return occ
 }
 
-// TerrainAt summarizes the heat tiles overlapping a rectangle. occ is the tile
-// occupancy returned by Occupancy or OccupancyOutside and may be nil while the
-// board is unknown.
-func (b *Board) TerrainAt(x, y, w, h int, occ []uint32) Terrain {
-	var t Terrain
-	if w <= 0 || h <= 0 || b.heatW == 0 {
-		return t
-	}
-	tx0, tx1 := x/heatTile, (x+w-1)/heatTile
-	ty0, ty1 := y/heatTile, (y+h-1)/heatTile
-	if tx0 < 0 {
-		tx0 = 0
-	}
-	if ty0 < 0 {
-		ty0 = 0
-	}
-	if tx1 >= b.heatW {
-		tx1 = b.heatW - 1
-	}
-	if ty1 >= b.heatH {
-		ty1 = b.heatH - 1
-	}
-	for ty := ty0; ty <= ty1; ty++ {
-		for tx := tx0; tx <= tx1; tx++ {
-			i := ty*b.heatW + tx
-			t.Heat += uint64(b.heat[i])
-			t.Bad += uint64(b.liveBad[i])
-			if i < len(occ) {
-				t.Occ += uint64(occ[i])
-			}
-			t.Tiles++
-		}
-	}
-	return t
-}
-
 // ApplySnapshot replaces the public picture and its history layers.
 func (b *Board) ApplySnapshot(s *Snapshot) {
 	if b.W != s.W || b.H != s.H {
@@ -290,11 +263,17 @@ func (b *Board) ApplySnapshot(s *Snapshot) {
 		b.ignore = ignore
 	}
 	// A reconnect snapshot is the only direct look at the canvas. Diff it
-	// against what we already know to seed the heat map with occupied or
-	// churning areas.
-	for i, c := range s.Colors {
-		if b.pub[i] != c {
-			b.bumpHeat(uint32(i), c)
+	// against what we already know to seed the activity map with areas that
+	// changed since the last look. The very first snapshot has nothing to be
+	// compared against: treating the whole canvas as freshly painted would mark
+	// every long-finished picture as a hotspot, so it only sets the baseline.
+	if !b.seen {
+		b.seen = true
+	} else {
+		for i, c := range s.Colors {
+			if b.pub[i] != c {
+				b.bumpHeat(uint32(i), c)
+			}
 		}
 	}
 	copy(b.pub, s.Colors)

@@ -12,10 +12,18 @@ func TestSnapshotHeatIgnoresOwnPalette(t *testing.T) {
 	red := RGBA(255, 0, 0)
 	b := NewBoard(w, h)
 	b.SetIgnoreColors([]uint32{white})
+	// The first snapshot only establishes the baseline; a later change is what
+	// counts as activity.
+	base := make([]uint32, w*h)
+	for i := range base {
+		base[i] = white
+	}
+	b.ApplySnapshot(&Snapshot{W: w, H: h, Version: 1, Colors: base})
 	colors := make([]uint32, w*h)
+	copy(colors, base)
 	colors[0] = red
 	colors[1] = white
-	b.ApplySnapshot(&Snapshot{W: w, H: h, Version: 1, Colors: colors})
+	b.ApplySnapshot(&Snapshot{W: w, H: h, Version: 2, Colors: colors})
 	if heat, _, _ := b.RegionScore(0, 0, 2, 2); heat != 1 {
 		t.Fatalf("heat = %d, want 1 (only the foreign colour counts)", heat)
 	}
@@ -25,13 +33,19 @@ func TestBestPlacementPrefersQuietArea(t *testing.T) {
 	const w, h = 40, 40
 	b := NewBoard(w, h)
 	// Make the top-left tile hot with foreign changes.
+	// The first snapshot is the baseline, so the hot tile has to show up as a
+	// later change.
 	colors := make([]uint32, w*h)
+	for i := range colors {
+		colors[i] = RGBA(255, 255, 255)
+	}
+	b.ApplySnapshot(&Snapshot{W: w, H: h, Version: 1, Colors: colors})
 	for y := 0; y < heatTile; y++ {
 		for x := 0; x < heatTile; x++ {
 			colors[y*w+x] = RGBA(1, 2, 3)
 		}
 	}
-	b.ApplySnapshot(&Snapshot{W: w, H: h, Version: 1, Colors: colors})
+	b.ApplySnapshot(&Snapshot{W: w, H: h, Version: 2, Colors: colors})
 	p := BestPlacement(b, PlacementOptions{
 		BoardW: w, BoardH: h, ImgW: 10, ImgH: 10,
 		Step: 10, Margin: 0, CurrentX: 0, CurrentY: 0,
@@ -148,22 +162,29 @@ func TestOccupancyOutsideCountsSamePaletteArt(t *testing.T) {
 			b.applyObs(uint32(y*w+x), black, 1)
 		}
 	}
-	// The block at the top-left sits inside our own rectangle: it is our picture.
-	self := b.TerrainAt(0, 0, 60, 60, b.OccupancyOutside(0, 0, 60, 60))
-	if self.Occupancy() != 0 {
-		t.Fatalf("own palette inside the rectangle counted as occupancy: %.2f", self.Occupancy())
+	blockSum := func(occ []uint32) int {
+		total := 0
+		for ty := 0; ty < 60; ty += heatTile {
+			for tx := 0; tx < 60; tx += heatTile {
+				total += int(occ[(ty/heatTile)*b.heatW+tx/heatTile])
+			}
+		}
+		return total
 	}
-	// The same colours outside it belong to another player.
-	foreign := b.TerrainAt(0, 0, 60, 60, b.OccupancyOutside(60, 0, 60, 60))
-	if foreign.Occupancy() < 0.99 {
-		t.Fatalf("same-palette foreign occupancy = %.2f, want the block", foreign.Occupancy())
+	// The block at the top-left sits inside our own rectangle: it is our picture.
+	if n := blockSum(b.OccupancyOutside(0, 0, 60, 60)); n != 0 {
+		t.Fatalf("own palette inside the rectangle counted as %d occupied pixels", n)
+	}
+	// The same colours outside it belong to another player: a full 60x60 block.
+	if n := blockSum(b.OccupancyOutside(60, 0, 60, 60)); n != 3600 {
+		t.Fatalf("same-palette foreign occupancy = %d, want 3600", n)
 	}
 	if occ := b.Occupancy()[0]; occ != 0 {
 		t.Fatalf("global occupancy = %d, want the palette ignored", occ)
 	}
 }
 
-func TestBestTerrainPlacementAvoidsSamePaletteArt(t *testing.T) {
+func TestBestQuietPlacementAvoidsSamePaletteArt(t *testing.T) {
 	const w, h = 120, 120
 	black := RGBA(0, 0, 0)
 	b := NewBoard(w, h)
@@ -180,10 +201,10 @@ func TestBestTerrainPlacementAvoidsSamePaletteArt(t *testing.T) {
 	if key == nil {
 		t.Fatal("no key weights for a filled target")
 	}
-	p := BestTerrainPlacement(b, PlacementOptions{
+	p := BestQuietPlacement(b, PlacementOptions{
 		BoardW: w, BoardH: h, ImgW: 12, ImgH: 12,
 		Step: 8, Margin: 0,
-	}, key, 400)
+	}, key)
 	if p.X < 60 && p.Y < 60 {
 		t.Fatalf("placement (%d,%d) sits on same-coloured foreign art", p.X, p.Y)
 	}
@@ -228,35 +249,7 @@ func TestSideForTokensSteps(t *testing.T) {
 	}
 }
 
-func TestTerrainCapacityDropsInOccupiedArea(t *testing.T) {
-	const w, h = 200, 200
-	b := NewBoard(w, h)
-	b.SetIgnoreColors([]uint32{RGBA(255, 255, 255)})
-	red := RGBA(255, 0, 0)
-	for y := 0; y < 60; y++ {
-		for x := 0; x < 60; x++ {
-			b.applyObs(uint32(y*w+x), red, 1)
-		}
-	}
-	occ := b.Occupancy()
-	busy := b.TerrainAt(0, 0, 40, 40, occ)
-	quiet := b.TerrainAt(120, 120, 40, 40, occ)
-	if busy.Occupancy() < 0.99 {
-		t.Fatalf("busy occupancy = %.2f, want the foreign block", busy.Occupancy())
-	}
-	if quiet.Occupancy() != 0 {
-		t.Fatalf("quiet occupancy = %.2f, want 0", quiet.Occupancy())
-	}
-	const area = 1000.0
-	if got := quiet.Capacity(area); math.Abs(got-area) > 1e-9 {
-		t.Fatalf("quiet capacity = %.1f, want %.1f", got, area)
-	}
-	if got := busy.Capacity(area); got >= quiet.Capacity(area) {
-		t.Fatalf("busy capacity = %.1f, want well below quiet", got)
-	}
-}
-
-func TestBestTerrainPlacementKeepsKeyAreaClear(t *testing.T) {
+func TestBestQuietPlacementKeepsKeyAreaClear(t *testing.T) {
 	const w, h = 120, 120
 	b := NewBoard(w, h)
 	b.SetIgnoreColors([]uint32{RGBA(255, 255, 255)})
@@ -273,15 +266,61 @@ func TestBestTerrainPlacementKeepsKeyAreaClear(t *testing.T) {
 	if key == nil {
 		t.Fatal("no key weights for a filled target")
 	}
-	p := BestTerrainPlacement(b, PlacementOptions{
+	p := BestQuietPlacement(b, PlacementOptions{
 		BoardW: w, BoardH: h, ImgW: 16, ImgH: 16,
 		Step: 8, Margin: 0,
-	}, key, 400)
+	}, key)
 	if p.X < w/2 {
 		t.Fatalf("placement (%d,%d) stays in the occupied half", p.X, p.Y)
 	}
-	if occ := b.TerrainAt(p.X, p.Y, 16, 16, b.Occupancy()).Occupancy(); occ > 0.2 {
-		t.Fatalf("placement occupancy = %.2f, want mostly free", occ)
+	occ := b.Occupancy()
+	total, tiles := 0, 0
+	for ty := p.Y / heatTile; ty <= (p.Y+15)/heatTile; ty++ {
+		for tx := p.X / heatTile; tx <= (p.X+15)/heatTile; tx++ {
+			total += int(occ[ty*b.heatW+tx])
+			tiles++
+		}
+	}
+	if share := float64(total) / float64(tiles*heatTile*heatTile); share > 0.2 {
+		t.Fatalf("placement occupancy = %.2f, want mostly free", share)
+	}
+}
+
+// The lesson that motivated the rewrite: a crowded but stable area is a better
+// spot than an empty area that other players keep repainting.
+func TestBestQuietPlacementPrefersOccupiedButQuiet(t *testing.T) {
+	const w, h = 160, 160
+	red := RGBA(255, 0, 0)
+	blue := RGBA(0, 0, 255)
+	b := NewBoard(w, h)
+	b.SetIgnoreColors([]uint32{RGBA(255, 255, 255)})
+	// Left half: covered by a foreign picture that never changes.
+	for y := 0; y < h; y++ {
+		for x := 0; x < w/2; x++ {
+			b.applyObs(uint32(y*w+x), red, 1)
+		}
+	}
+	// Right half: looks empty but is repainted constantly.
+	for n := 0; n < 40; n++ {
+		for y := 0; y < h; y++ {
+			for x := w / 2; x < w; x++ {
+				b.bumpHeat(uint32(y*w+x), blue)
+			}
+		}
+	}
+	tgt := BuildTarget(20, 20, func(x, y int) (uint32, bool) {
+		return RGBA(255, 255, 255), x >= 2 && x < 18 && y >= 2 && y < 18
+	})
+	key := BuildKeyWeights(tgt)
+	if key == nil {
+		t.Fatal("no key weights for a filled target")
+	}
+	p := BestQuietPlacement(b, PlacementOptions{
+		BoardW: w, BoardH: h, ImgW: 16, ImgH: 16,
+		Step: 8, Margin: 0,
+	}, key)
+	if p.X >= w/2 {
+		t.Fatalf("placement (%d,%d) picked the empty but repainted half", p.X, p.Y)
 	}
 }
 

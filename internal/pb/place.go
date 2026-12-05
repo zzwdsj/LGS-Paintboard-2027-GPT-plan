@@ -2,6 +2,7 @@ package pb
 
 import (
 	"math"
+	"time"
 )
 
 // Placement is a target top-left position on the board.
@@ -100,27 +101,6 @@ func BuildKeyWeights(t *Target) *KeyWeights {
 	return &KeyWeights{Cols: cols, Rows: rows, W: w}
 }
 
-// terrainWindow expands a picture rectangle so the decision also looks at the
-// surroundings, then clips it to the board.
-func terrainWindow(x, y, w, h, boardW, boardH int) (x0, y0, x1, y1 int) {
-	pad := maxInt(24, maxInt(w, h)/4)
-	x0, y0 = x-pad, y-pad
-	x1, y1 = x+w+pad, y+h+pad
-	if x0 < 0 {
-		x0 = 0
-	}
-	if y0 < 0 {
-		y0 = 0
-	}
-	if x1 > boardW {
-		x1 = boardW
-	}
-	if y1 > boardH {
-		y1 = boardH
-	}
-	return
-}
-
 // searchPlacement walks the placement grid and keeps the lowest-scoring spot.
 // Ties are broken in favour of a position farther from the current one so that
 // a contested region actually moves; with PrefNear, or with MaxDist to bound the
@@ -188,48 +168,41 @@ func searchPlacement(opt PlacementOptions, score func(x, y int) float64) Placeme
 	return best
 }
 
-// BestPlacement picks the quietest spot for the target. The score combines
-// canvas heat (the directly fetched board) with live overwrite evidence from
-// token sonar surveys.
+// occWeight is the only role left for occupancy: a weak tie-break. The main
+// signal is how often an area is actually repainted, so a crowded but stable
+// area beats an empty area that other players keep painting over.
+const occWeight = 0.05
+
+// BestPlacement picks the least repainted spot for the target rectangle.
 func BestPlacement(b *Board, opt PlacementOptions) Placement {
 	return searchPlacement(opt, func(x, y int) float64 {
-		heat, bad, _ := b.RegionScore(x, y, opt.ImgW, opt.ImgH)
-		return float64(heat + 8*bad)
+		return b.RepaintRisk(x, y, opt.ImgW, opt.ImgH)
 	})
 }
 
-// BestTerrainPlacement picks a spot that keeps the key parts of the picture on
-// quiet, unoccupied terrain and whose surroundings can support roughly the
-// token-estimated area. tokenArea is the token-only capacity in pixels; 0
-// disables the size term. It falls back to BestPlacement without key weights.
-func BestTerrainPlacement(b *Board, opt PlacementOptions, key *KeyWeights, tokenArea float64) Placement {
+// BestQuietPlacement picks a spot that keeps the key parts of the picture on
+// tiles that are rarely repainted. Occupancy only breaks ties, so a region
+// covered by long-finished artwork is preferred over an empty but busy one.
+// It falls back to BestPlacement without key weights.
+func BestQuietPlacement(b *Board, opt PlacementOptions, key *KeyWeights) Placement {
 	if b == nil || key == nil || len(key.W) == 0 {
 		return BestPlacement(b, opt)
 	}
 	occ := b.OccupancyOutside(opt.SelfX, opt.SelfY, opt.SelfW, opt.SelfH)
+	now := time.Now().UnixNano()
+	tilePx := float64(heatTile * heatTile)
 	return searchPlacement(opt, func(x, y int) float64 {
-		pressure := keyPressure(b, occ, key, x, y, opt.ImgW, opt.ImgH)
-		x0, y0, x1, y1 := terrainWindow(x, y, opt.ImgW, opt.ImgH, b.W, b.H)
-		t := b.TerrainAt(x0, y0, x1-x0, y1-y0, occ)
-		gap := 0.0
-		if tokenArea > 0 {
-			gap = 1 - t.FreeFraction()
-			if gap < 0 {
-				gap = 0
-			}
-		}
-		return pressure*2.5 + gap*4
+		return keyRepaintRisk(b, occ, key, x, y, opt.ImgW, opt.ImgH, now, tilePx)
 	})
 }
 
-// keyPressure averages the foreign churn and occupancy over the cells that
-// carry the picture's shape. Churn is normalized so a single hot tile cannot
-// dominate the whole score.
-func keyPressure(b *Board, occ []uint32, key *KeyWeights, x, y, iw, ih int) float64 {
-	if key.Cols <= 0 || key.Rows <= 0 || len(b.heat) == 0 {
+// keyRepaintRisk averages the recent repaint rate over the cells that carry the
+// picture's shape. The rate is saturated so one hot tile cannot dominate, and
+// occupancy is added with a small weight only.
+func keyRepaintRisk(b *Board, occ []uint32, key *KeyWeights, x, y, iw, ih int, now int64, tilePx float64) float64 {
+	if key.Cols <= 0 || key.Rows <= 0 || len(b.act) == 0 {
 		return 0
 	}
-	tilePx := float64(heatTile * heatTile)
 	var sum, wsum float64
 	for r := 0; r < key.Rows; r++ {
 		by := y + (2*r+1)*ih/(2*key.Rows)
@@ -252,13 +225,12 @@ func keyPressure(b *Board, occ []uint32, key *KeyWeights, x, y, iw, ih int) floa
 				bx = b.W - 1
 			}
 			ti := (by/heatTile)*b.heatW + bx/heatTile
-			churn := (float64(b.heat[ti]) + 4*float64(b.liveBad[ti])) / tilePx
-			churn /= 1 + churn
+			risk := 1 - math.Exp(-b.activityAt(ti, now)/tilePx)
 			occupied := 0.0
 			if ti < len(occ) {
 				occupied = float64(occ[ti]) / tilePx
 			}
-			sum += w * (churn + occupied)
+			sum += w * (risk + occWeight*occupied)
 			wsum += w
 		}
 	}

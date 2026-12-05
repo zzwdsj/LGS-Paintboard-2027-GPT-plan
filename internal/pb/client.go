@@ -89,13 +89,13 @@ type Config struct {
 	MoveMargin   int           // placement margin from the board edge
 
 	// AutoSize enables the token ladder: the target is rebuilt whenever the
-	// active token count crosses a size step. PxPerToken still informs placement
-	// scoring but is no longer required to enable sizing.
+	// active token count crosses a size step. Placement uses the measured
+	// repaint rate, not the token count.
 	AutoSize bool
 
 	// Token-count based sizing. Scale is the initial image scale (below 1
-	// shrinks the source), PxPerToken the number of foreground pixels one token
-	// can hold, and MaxScale a hard upper bound. Resizes are rare by design: the
+	// shrinks the source), PxPerToken the capacity reported through the admin
+	// policy, and MaxScale a hard upper bound. Resizes are rare by design: the
 	// token count must settle and the step must change before the target is
 	// rebuilt.
 	Scale      float64
@@ -163,6 +163,11 @@ const (
 	// winningRatio skips relocation while the foreground is already this
 	// complete: abandoning visible progress is worse than a contested area.
 	winningRatio = 0.6
+	// hotspotRisk is the measured repaint rate at which the current spot counts
+	// as busy, and quietGain the factor by which a candidate must be quieter
+	// before the picture moves. Both are fractions of the saturated activity.
+	hotspotRisk = 0.12
+	quietGain   = 0.6
 	// strictMoveRadius bounds a relocation on the official server, where brush
 	// travel costs k=1 s per pixel and the public view is 10 minutes stale.
 	strictMoveRadius = 140
@@ -714,18 +719,19 @@ func (b *Bot) onTick(t *Tick) {
 	}
 }
 
-// maybeRelocate places the picture on terrain that can actually hold it.
+// maybeRelocate places the picture where it is least likely to be repainted.
 //
-// The score combines update frequency (canvas heat and sonar overwrites),
-// foreign occupancy, the damage such activity would do to the picture's key
-// areas, and how close the surrounding terrain's sustainable size is to the
-// token-estimated size. The first call picks the initial position from the
-// canvas alone.
+// The main signal is the measured repaint rate: how often other players change
+// pixels there right now. Occupancy is nearly irrelevant, because a region
+// covered by a long-finished drawing is stable and therefore good, while an
+// empty region can still be a hotspot. Live token sonar adds direct evidence
+// that our own pixels are being overwritten. The first call picks the initial
+// position from the canvas alone.
 //
-// Relocation is deliberately conservative: the current spot has to be full or
-// churning enough that the picture cannot continue, several consecutive surveys
+// Relocation is deliberately conservative: the current spot has to be busy or
+// the picture has to be overwritten repeatedly, several consecutive surveys
 // have to agree, the logo must not be mostly complete, and the candidate has to
-// be clearly roomier. Otherwise the bot stays put.
+// be clearly quieter. Otherwise the bot stays put.
 func (b *Bot) maybeRelocate(initial bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -763,7 +769,6 @@ func (b *Bot) maybeRelocate(initial bool) {
 			return
 		}
 		b.nextMove = now.Add(interval)
-		b.board.DecayHeat()
 		if b.eng.Phase() != 0 {
 			b.badStreak, b.moveStreak = 0, 0
 			return // background covers the whole board; moving is pointless
@@ -785,22 +790,17 @@ func (b *Bot) maybeRelocate(initial bool) {
 		CurrentY:     y0,
 		AvoidCurrent: !initial,
 	}
-	occ := b.board.OccupancyOutside(0, 0, 0, 0)
 	if !initial {
 		opt.MaxDist = maxDist
 		opt.PrefNear = prefNear
 		// Our current picture rectangle: its pixels are our own work even though
 		// they use the logo palette, which is otherwise treated as foreign.
 		opt.SelfX, opt.SelfY, opt.SelfW, opt.SelfH = x0, y0, iw, ih
-		occ = b.board.OccupancyOutside(x0, y0, iw, ih)
 	}
-	area := b.tokenAreaLocked()
 	key := BuildKeyWeights(b.tgt)
-	p := BestTerrainPlacement(b.board, opt, key, area)
+	p := BestQuietPlacement(b.board, opt, key)
 	if !initial {
-		// The current spot must genuinely be unable to continue: sustained
-		// overwrites of our pixels and either almost no free surface or terrain
-		// capacity far below what the tokens could hold.
+		// Direct sonar evidence that our own pixels keep being overwritten.
 		_, bad, good := b.board.RegionScore(x0, y0, iw, ih)
 		overwrite := 0.0
 		if bad+good > 0 {
@@ -811,36 +811,35 @@ func (b *Bot) maybeRelocate(initial bool) {
 		} else {
 			b.badStreak = 0
 		}
-		cur := b.terrainAround(x0, y0, iw, ih, occ)
-		curCap := cur.Capacity(area)
-		starved := cur.Occupancy() > 0.85
-		if area > 0 && curCap < 0.5*area {
-			starved = true
-		}
+		// The main signal: how often the current spot versus the candidate is
+		// actually being repainted.
+		curRisk := b.board.RepaintRisk(x0, y0, iw, ih)
+		nextRisk := b.board.RepaintRisk(p.X, p.Y, iw, ih)
 		done, total := b.foregroundProgressLocked()
 		progress := 0.0
 		if total > 0 {
 			progress = float64(done) / float64(total)
 		}
 		contested := b.badStreak >= streakNeed
-		b.log.Printf("survey: logo (%d,%d) %dx%d occupancy %.2f, capacity %.0f/%.0f, overwrite %.2f (%d/%d), done %.0f%%, contested=%v starved=%v",
-			x0, y0, iw, ih, cur.Occupancy(), curCap, area, overwrite, bad, bad+good, progress*100, contested, starved)
-		if progress >= winningRatio || !starved {
+		hot := curRisk >= hotspotRisk && nextRisk <= curRisk*quietGain
+		b.log.Printf("survey: logo (%d,%d) %dx%d repaint %.3f -> %.3f, overwrite %.2f (%d/%d), done %.0f%%, contested=%v hot=%v",
+			x0, y0, iw, ih, curRisk, nextRisk, overwrite, bad, bad+good, progress*100, contested, hot)
+		if progress >= winningRatio {
 			b.badStreak, b.moveStreak = 0, 0
 			return
 		}
-		if !contested || (p.X == x0 && p.Y == y0) {
+		if !contested && !hot {
+			b.moveStreak = 0
 			return
 		}
-		// Do not move for a marginal improvement: the candidate has to offer
-		// clearly more sustainable room than the current spot.
-		next := b.terrainAround(p.X, p.Y, iw, ih, occ)
-		if area > 0 {
-			if next.Capacity(area) < curCap*1.4 {
-				b.log.Printf("relocate: candidate (%d,%d) capacity %.0f is not clearly better than %.0f", p.X, p.Y, next.Capacity(area), curCap)
-				return
-			}
-		} else if next.FreeFraction() < cur.FreeFraction()*1.4 {
+		if p.X == x0 && p.Y == y0 {
+			return
+		}
+		// Do not move for a marginal improvement: the candidate has to be
+		// clearly quieter than the current spot. A spot with no measured
+		// activity cannot be quieter, so sonar-only moves are still allowed.
+		if curRisk > 0 && nextRisk > curRisk*quietGain {
+			b.log.Printf("relocate: candidate (%d,%d) repaint %.3f is not clearly quieter than %.3f", p.X, p.Y, nextRisk, curRisk)
 			return
 		}
 	}
@@ -862,23 +861,22 @@ func (b *Bot) maybeRelocate(initial bool) {
 		return
 	}
 	if initial {
-		heat, _, _ := b.board.RegionScore(x0, y0, iw, ih)
-		terr := b.terrainAround(p.X, p.Y, iw, ih, occ)
-		b.log.Printf("placement: logo (%d,%d) -> (%d,%d), scale %.2f, old heat %d, new occupancy %.2f, capacity %.0f/%.0f",
-			x0, y0, p.X, p.Y, scale, heat, terr.Occupancy(), terr.Capacity(area), area)
+		curRisk := b.board.RepaintRisk(x0, y0, iw, ih)
+		nextRisk := b.board.RepaintRisk(p.X, p.Y, iw, ih)
+		b.log.Printf("placement: logo (%d,%d) -> (%d,%d), scale %.2f, repaint %.3f -> %.3f",
+			x0, y0, p.X, p.Y, scale, curRisk, nextRisk)
 		b.moveStreak = 0
 		b.sizePending = false
 	} else {
 		_, bad, good := b.board.RegionScore(x0, y0, iw, ih)
-		heat, _, _ := b.board.RegionScore(p.X, p.Y, iw, ih)
 		ov := 0.0
 		if bad+good > 0 {
 			ov = float64(bad) / float64(bad+good)
 		}
-		cur := b.terrainAround(x0, y0, iw, ih, occ)
-		next := b.terrainAround(p.X, p.Y, iw, ih, occ)
-		b.log.Printf("relocate: logo (%d,%d) -> (%d,%d), overwrite %.2f (%d/%d), new heat %d, capacity %.0f -> %.0f",
-			x0, y0, p.X, p.Y, ov, bad, bad+good, heat, cur.Capacity(area), next.Capacity(area))
+		curRisk := b.board.RepaintRisk(x0, y0, iw, ih)
+		nextRisk := b.board.RepaintRisk(p.X, p.Y, iw, ih)
+		b.log.Printf("relocate: logo (%d,%d) -> (%d,%d), overwrite %.2f (%d/%d), repaint %.3f -> %.3f",
+			x0, y0, p.X, p.Y, ov, bad, bad+good, curRisk, nextRisk)
 		b.moveStreak++
 	}
 	b.scale = scale
@@ -895,12 +893,6 @@ func (b *Bot) maybeRelocate(initial bool) {
 		cooldown *= 2
 	}
 	b.nextMove = time.Now().Add(cooldown)
-}
-
-// terrainAround summarizes the expanded window around a picture rectangle.
-func (b *Bot) terrainAround(x, y, w, h int, occ []uint32) Terrain {
-	x0, y0, x1, y1 := terrainWindow(x, y, w, h, b.board.W, b.board.H)
-	return b.board.TerrainAt(x0, y0, x1-x0, y1-y0, occ)
 }
 
 // foregroundProgressLocked reports how many foreground pixels we have actually
@@ -1036,24 +1028,6 @@ func (b *Bot) buildSizedLocked(n, offX, offY int) (*Target, float64, error) {
 	return nil, scale, fmt.Errorf("drawing does not fit the %d px step", tier)
 }
 
-// tokenAreaLocked is the raw token capacity in foreground pixels. It is zero
-// when automatic sizing is disabled or no token is active. The caller must hold
-// b.mu.
-func (b *Bot) tokenAreaLocked() float64 {
-	if b.cfg.PxPerToken <= 0 || b.tgt == nil {
-		return 0
-	}
-	px := b.cfg.PxPerToken
-	if b.rules != nil {
-		px = b.rules.PixelsPerToken(px)
-	}
-	n := len(b.toks)
-	if px <= 0 || n == 0 {
-		return 0
-	}
-	return float64(n * px)
-}
-
 // maybeResize re-sizes the picture when the token count moves to a different
 // size step. A resize discards all progress, so it only happens after the token
 // count has been stable for a while and at most once per resizeCooldown. Once
@@ -1170,10 +1144,8 @@ func (b *Bot) ForceRelocate() bool {
 		SelfW:        iw,
 		SelfH:        ih,
 	}
-	b.board.DecayHeat()
-	area := b.tokenAreaLocked()
 	key := BuildKeyWeights(b.tgt)
-	p := BestTerrainPlacement(b.board, opt, key, area)
+	p := BestQuietPlacement(b.board, opt, key)
 	if p.X == x0 && p.Y == y0 {
 		b.log.Printf("force-relocate: logo already at the best spot (%d,%d)", x0, y0)
 		return false
