@@ -175,6 +175,57 @@ func TestStorePersistence(t *testing.T) {
 	}
 }
 
+func TestStoreLoadsLogsLazily(t *testing.T) {
+	dir := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	s, err := NewStore(dir, 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := testSecret(0x31)
+	s.Add(secret)
+	s.OnPaint(pb.PaintEvent{Token: secret, Slot: 1, Idx: 2, Status: pb.StatusOK})
+	s.Flush()
+
+	again, err := NewStore(dir, 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := again.byID[tokenID(secret)]
+	if st == nil {
+		t.Fatal("token should reload")
+	}
+	if st.loaded || len(st.Entries) != 0 {
+		t.Fatalf("log loaded eagerly: loaded=%v entries=%d", st.loaded, len(st.Entries))
+	}
+	if sum := again.Tokens(); len(sum) != 1 || sum[0].Entries != -1 {
+		t.Fatalf("summary = %+v, want an unknown entry count", sum)
+	}
+
+	view, ok := again.Snapshot(tokenID(secret))
+	if !ok || len(view.Entries) != 1 {
+		t.Fatalf("snapshot = %v entries=%d, want 1", ok, len(view.Entries))
+	}
+	if !st.loaded {
+		t.Fatal("snapshot should load the log")
+	}
+	if got := again.Tokens()[0].Entries; got != 1 {
+		t.Fatalf("entries after load = %d, want 1", got)
+	}
+
+	// A new record on a lazily loaded token must keep the persisted history.
+	again.OnPaint(pb.PaintEvent{Token: secret, Slot: 1, Idx: 3, Status: pb.StatusOK})
+	again.Flush()
+	third, err := NewStore(dir, 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, _ = third.Snapshot(tokenID(secret))
+	if len(view.Entries) != 2 {
+		t.Fatalf("entries after append = %d, want 2", len(view.Entries))
+	}
+}
+
 func TestPersistedTokensPreferAccessKey(t *testing.T) {
 	dir := t.TempDir()
 	logger := log.New(io.Discard, "", 0)

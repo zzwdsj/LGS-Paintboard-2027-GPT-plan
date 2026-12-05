@@ -305,7 +305,7 @@ async function loadTokens() {
       `<td class="mono">${escapeHTML(t.masked)}</td>` +
       `<td>${source}</td>` +
       `<td><span class="pill ${cls}">${escapeHTML(t.status)}</span></td>` +
-      `<td class="mono">${t.entries}</td>` +
+      `<td class="mono">${t.entries < 0 ? "—" : t.entries}</td>` +
       `<td class="mono">${fmtTime(t.added)}</td>` +
       `<td><button class="danger" data-id="${escapeHTML(t.id)}">删除</button></td>`;
     body.appendChild(tr);

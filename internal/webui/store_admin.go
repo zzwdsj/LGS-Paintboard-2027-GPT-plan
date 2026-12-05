@@ -37,12 +37,16 @@ func (s *Store) Tokens() []TokenSummary {
 	out := make([]TokenSummary, 0, len(s.order))
 	for _, id := range s.order {
 		st := s.byID[id]
+		entries := -1 // log not read yet; -1 tells the UI the count is unknown
+		if st.loaded {
+			entries = len(st.Entries)
+		}
 		out = append(out, TokenSummary{
 			ID:      st.ID,
 			Masked:  Masked(st.Secret),
 			Status:  st.Status,
 			Added:   st.Added.UnixMilli(),
-			Entries: len(st.Entries),
+			Entries: entries,
 			FromKey: st.FromKey,
 		})
 	}

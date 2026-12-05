@@ -18,7 +18,9 @@ import (
 
 const (
 	// entryCap bounds how many records are kept per token (and on disk).
-	entryCap = 400
+	// The log is a debugging aid, not a history, so a small window keeps the
+	// per-token footprint low across a large token pool.
+	entryCap = 100
 )
 
 // Entry is one bind or paint record for a token.
@@ -42,6 +44,10 @@ type TokenState struct {
 	Status  string // queued, bound, invalid
 	FromKey bool   // obtained by exchanging a Luogu access key
 	Entries []Entry
+	// loaded is set once Entries has been read from (or found absent on) disk.
+	// Logs are loaded lazily: a pool with thousands of tokens would otherwise
+	// keep every historical log in memory for the whole process lifetime.
+	loaded bool
 }
 
 type tokenFile struct {
@@ -110,7 +116,6 @@ func NewStore(dir string, w, h int, logger *log.Logger) (*Store, error) {
 				continue
 			}
 			st := &TokenState{ID: tokenID(secret), Secret: secret, Added: time.UnixMilli(item.Added), Status: "queued", FromKey: item.FromKey}
-			s.loadEntries(st)
 			s.byID[st.ID] = st
 			s.byKey[secret] = st.ID
 			s.order = append(s.order, st.ID)
@@ -391,6 +396,7 @@ func (s *Store) Snapshot(id string) (tokenView, bool) {
 	if !ok {
 		return tokenView{}, false
 	}
+	s.loadEntries(st)
 	entries := make([]Entry, 0, len(st.Entries))
 	for i := len(st.Entries) - 1; i >= 0; i-- {
 		e := st.Entries[i]
@@ -463,6 +469,9 @@ func (s *Store) flush() {
 }
 
 func (s *Store) pushLocked(st *TokenState, e Entry) {
+	// Appending to a not-yet-loaded log must preserve its persisted part,
+	// otherwise the next flush would overwrite the file with only the new entry.
+	s.loadEntries(st)
 	st.Entries = append(st.Entries, e)
 	if len(st.Entries) > entryCap {
 		st.Entries = append(st.Entries[:0], st.Entries[len(st.Entries)-entryCap:]...)
@@ -471,6 +480,10 @@ func (s *Store) pushLocked(st *TokenState, e Entry) {
 }
 
 func (s *Store) loadEntries(st *TokenState) {
+	if st.loaded {
+		return
+	}
+	st.loaded = true
 	data, err := os.ReadFile(s.logsPath(st.ID))
 	if err != nil {
 		return
