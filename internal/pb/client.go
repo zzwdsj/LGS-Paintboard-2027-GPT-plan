@@ -176,6 +176,12 @@ const (
 	// before the picture moves. Both are fractions of the saturated activity.
 	hotspotRisk = 0.12
 	quietGain   = 0.6
+	// revertHotspot is the average revert speed (see Board.RevertRisk) at which
+	// a spot counts as contested: changes there are undone almost immediately.
+	// A spot is only judged this way once it has minRevertSamples samples;
+	// below that the old repaint signal is used instead.
+	revertHotspot    = 0.3
+	minRevertSamples = 16
 	// strictMoveRadius bounds a relocation on the official server, where brush
 	// travel costs k=1 s per pixel and the public view is 10 minutes stale.
 	strictMoveRadius = 140
@@ -830,6 +836,15 @@ func (b *Bot) maybeRelocate(initial bool) {
 		// actually being repainted.
 		curRisk := b.board.RepaintRisk(x0, y0, iw, ih)
 		nextRisk := b.board.RepaintRisk(p.X, p.Y, iw, ih)
+		// Stronger signal: how fast foreign changes are changed back. A spot
+		// whose changes are undone at once is contested even when the total
+		// change count looks modest. It only overrides the repaint rate once
+		// enough reverts were measured.
+		curRev := b.board.RevertRisk(x0, y0, iw, ih)
+		curRevN := b.board.RevertSamples(x0, y0, iw, ih)
+		nextRev := b.board.RevertRisk(p.X, p.Y, iw, ih)
+		nextRevN := b.board.RevertSamples(p.X, p.Y, iw, ih)
+		useRev := curRevN >= minRevertSamples
 		done, total := b.foregroundProgressLocked()
 		progress := 0.0
 		if total > 0 {
@@ -837,8 +852,11 @@ func (b *Bot) maybeRelocate(initial bool) {
 		}
 		contested := b.badStreak >= streakNeed
 		hot := curRisk >= hotspotRisk && nextRisk <= curRisk*quietGain
-		b.log.Printf("survey: logo (%d,%d) %dx%d repaint %.3f -> %.3f, overwrite %.2f (%d/%d), done %.0f%%, contested=%v hot=%v",
-			x0, y0, iw, ih, curRisk, nextRisk, overwrite, bad, bad+good, progress*100, contested, hot)
+		if useRev {
+			hot = curRev >= revertHotspot && (nextRevN < minRevertSamples || nextRev <= curRev*quietGain)
+		}
+		b.log.Printf("survey: logo (%d,%d) %dx%d repaint %.3f -> %.3f, revert %.3f -> %.3f (%d/%d samples), overwrite %.2f (%d/%d), done %.0f%%, contested=%v hot=%v",
+			x0, y0, iw, ih, curRisk, nextRisk, curRev, nextRev, curRevN, nextRevN, overwrite, bad, bad+good, progress*100, contested, hot)
 		if progress >= winningRatio && !hot {
 			b.badStreak, b.moveStreak = 0, 0
 			return
@@ -853,8 +871,15 @@ func (b *Bot) maybeRelocate(initial bool) {
 		// Do not move for a marginal improvement: the candidate has to be
 		// clearly quieter than the current spot. A spot with no measured
 		// activity cannot be quieter, so sonar-only moves are still allowed.
-		if curRisk > 0 && nextRisk > curRisk*quietGain {
-			b.log.Printf("relocate: candidate (%d,%d) repaint %.3f is not clearly quieter than %.3f", p.X, p.Y, nextRisk, curRisk)
+		curSig, nextSig := curRisk, nextRisk
+		if useRev {
+			curSig, nextSig = curRev, nextRev
+			if nextRevN < minRevertSamples {
+				nextSig = 0
+			}
+		}
+		if curSig > 0 && nextSig > curSig*quietGain {
+			b.log.Printf("relocate: candidate (%d,%d) signal %.3f is not clearly quieter than %.3f", p.X, p.Y, nextSig, curSig)
 			return
 		}
 	}

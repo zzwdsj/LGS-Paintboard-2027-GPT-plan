@@ -3,6 +3,7 @@ package pb
 import (
 	"math"
 	"sort"
+	"time"
 )
 
 // Token is one paint token bound to a slot.
@@ -31,6 +32,17 @@ type Token struct {
 	// A dedicated crew keeps the text readable while the rest of the tokens move
 	// on to other work.
 	CaptionCrew bool
+
+	// Region is the work region this token owns inside the figure. The figure is
+	// cut into six lines and every line into regions, so a token normally stays
+	// in one small area instead of crossing the whole picture. -1 means none.
+	Region int
+	// AidRegion, when >= 0, is a neighbouring region this token temporarily
+	// reinforces because it is being fought over. It is recomputed every step.
+	AidRegion int
+	// Scout marks a token that does not own a region: it surveys contested spots
+	// and reveals the canvas around them through its sonar.
+	Scout bool
 }
 
 // chunkIter walks a token's chunk. A contiguous chunk is one range; a block
@@ -133,13 +145,50 @@ type Engine struct {
 
 	capList []int32 // foreground positions that belong to the caption line
 	capMark []bool  // foreground position -> belongs to the caption
+
+	// The figure is split into six lines (one per stroke of the mark) and every
+	// line is cut into compact work regions, one per token. lineOf maps a
+	// foreground position to its line; linePos lists the positions of a line in
+	// Hilbert order so a split stays spatially contiguous.
+	lineOf  []int8
+	linePos [6][]int32
+
+	// Work regions are the areas a token owns. workPos holds their pixels and
+	// posWork maps a foreground position back to its region. workAdj is the
+	// region adjacency graph used to pull help from nearby areas.
+	workStart []int
+	workN     []int
+	workPos   []int32
+	posWork   []int16
+	workLine  []int8
+	workAdj   [][]int
+	workFast  []bool // work region is being reverted faster than it can be painted
+
+	// paintAt is the local time of our last accepted paint per foreground
+	// position. When the pixel is seen wrong again, the elapsed time is the
+	// "changed back" latency: a short one means somebody is fighting us there.
+	paintAt  []int64
+	regRev   []float64 // per tile: decayed EMA of 1/latency (per second)
+	regRevN  []int     // per tile: revert samples
+	regRevAt []int64   // per tile: last revert time
+	regFast  []bool    // per tile: losses come back too quickly to keep up
 }
+
+// Inversion thresholds. A tile that gets changed back within revertWindow is
+// being fought over; a token crew is pulled there from its neighbours.
+const (
+	engineRevertHalfLife = 3 * time.Minute
+	revertWindow         = 30 * time.Second
+	revertMinN           = 2
+	aidMaxDepth          = 3
+)
 
 // NewEngine assigns equal chunks to the tokens.
 func NewEngine(t *Target, b *Board, tokens []*Token, rules *Rules) *Engine {
 	e := &Engine{T: t, B: b, Tokens: tokens, Rules: rules}
 	e.pendingUntil = make([]uint64, t.W*t.H)
 	e.attempted = make([]bool, len(t.Idx))
+	e.paintAt = make([]int64, len(t.Idx))
 	e.fgTokens = len(tokens)
 	e.lastN = len(tokens)
 	e.buildRegions()
@@ -155,6 +204,11 @@ func (e *Engine) buildRegions() {
 	e.regStart, e.regN, e.regW, e.regBad = nil, nil, nil, nil
 	e.regPos, e.regOrder, e.posReg, e.damaged = nil, nil, nil, nil
 	e.capList, e.capMark = nil, nil
+	e.lineOf = nil
+	e.linePos = [6][]int32{}
+	e.workStart, e.workN, e.workPos, e.posWork = nil, nil, nil, nil
+	e.workLine, e.workAdj, e.workFast = nil, nil, nil
+	e.regRev, e.regRevN, e.regRevAt, e.regFast = nil, nil, nil, nil
 	fgN := e.T.ForegroundCount()
 	if fgN == 0 {
 		return
@@ -237,6 +291,110 @@ func (e *Engine) buildRegions() {
 		}
 		return e.regN[a] > e.regN[b]
 	})
+	// The tile grid above scores damage. Tokens work on the six-line partition
+	// instead, so that every token owns one compact stroke area.
+	e.regRev = make([]float64, len(e.regN))
+	e.regRevN = make([]int, len(e.regN))
+	e.regRevAt = make([]int64, len(e.regN))
+	e.regFast = make([]bool, len(e.regN))
+	e.partitionLines(fgN, x0, y0, x1, y1)
+}
+
+// partitionLines splits the figure into six parts, one per stroke of the mark.
+// It clusters the foreground around six seeds placed evenly on a circle, which
+// follows the mark's six-fold symmetry without hard-coding coordinates; if a
+// cluster comes out empty it falls back to equal angular sectors. The caption is
+// left out because its own crew owns those cells.
+func (e *Engine) partitionLines(fgN, x0, y0, x1, y1 int) {
+	e.lineOf = make([]int8, fgN)
+	for i := range e.lineOf {
+		e.lineOf[i] = -1
+	}
+	type pt struct{ pos, x, y int }
+	var pts []pt
+	var sx, sy int
+	for pos := 0; pos < fgN; pos++ {
+		if e.inCaption(pos) {
+			continue
+		}
+		idx := e.T.Idx[pos]
+		x, y := int(idx)%e.T.W, int(idx)/e.T.W
+		pts = append(pts, pt{pos, x, y})
+		sx += x
+		sy += y
+	}
+	if len(pts) == 0 {
+		return
+	}
+	cx := float64(sx) / float64(len(pts))
+	cy := float64(sy) / float64(len(pts))
+	span := float64(maxInt(x1-x0, y1-y0))
+	if span < 1 {
+		span = 1
+	}
+	var ccx, ccy [6]float64
+	for i := 0; i < 6; i++ {
+		a := 2 * math.Pi * float64(i) / 6
+		ccx[i] = cx + span*0.32*math.Cos(a)
+		ccy[i] = cy + span*0.32*math.Sin(a)
+	}
+	assign := make([]int8, len(pts))
+	for iter := 0; iter < 12; iter++ {
+		var sumX, sumY [6]float64
+		var cnt [6]int
+		for i, p := range pts {
+			best, bestD := 0, math.MaxFloat64
+			for l := 0; l < 6; l++ {
+				dx, dy := float64(p.x)-ccx[l], float64(p.y)-ccy[l]
+				if d := dx*dx + dy*dy; d < bestD {
+					best, bestD = l, d
+				}
+			}
+			assign[i] = int8(best)
+			sumX[best] += float64(p.x)
+			sumY[best] += float64(p.y)
+			cnt[best]++
+		}
+		empty := false
+		for l := 0; l < 6; l++ {
+			if cnt[l] == 0 {
+				empty = true
+				break
+			}
+			ccx[l] = sumX[l] / float64(cnt[l])
+			ccy[l] = sumY[l] / float64(cnt[l])
+		}
+		if empty {
+			break
+		}
+	}
+	empty := false
+	var cnt [6]int
+	for _, l := range assign {
+		cnt[l]++
+	}
+	for l := 0; l < 6; l++ {
+		if cnt[l] == 0 {
+			empty = true
+		}
+	}
+	if empty {
+		// Even angular sectors around the centroid: always six non-empty parts
+		// as long as there are at least six pixels.
+		for i, p := range pts {
+			a := math.Atan2(float64(p.y)-cy, float64(p.x)-cx) + math.Pi
+			l := int(a / (2 * math.Pi / 6))
+			if l >= 6 {
+				l = 5
+			}
+			assign[i] = int8(l)
+		}
+	}
+	e.linePos = [6][]int32{}
+	for i, p := range pts {
+		e.lineOf[p.pos] = assign[i]
+		e.linePos[assign[i]] = append(e.linePos[assign[i]], int32(p.pos))
+	}
 }
 
 // isStrokeEdge reports whether a foreground pixel sits on the silhouette or on a
@@ -278,6 +436,7 @@ func regionDamaged(n, bad int) bool {
 // painted are incompleteness rather than damage, so the first sweep keeps its
 // compact Hilbert order instead of everyone rushing to one tile.
 func (e *Engine) refreshDamage() {
+	now := time.Now().UnixNano()
 	totalPx, totalW := 0, 0
 	for r, n := range e.regN {
 		totalPx += n
@@ -294,6 +453,11 @@ func (e *Engine) refreshDamage() {
 			missing++
 			if e.attempted[pos] {
 				overrun++
+				// A pixel we painted that is wrong again is a "changed back"
+				// event; how long it survived is the contest signal.
+				if e.paintAt[pos] > 0 {
+					e.noteRevert(pos, now)
+				}
 			}
 		}
 		e.regBad[r] = overrun
@@ -302,6 +466,9 @@ func (e *Engine) refreshDamage() {
 			damagedW += e.regW[r]
 		}
 	}
+	e.updateContest(now)
+	e.refreshWorkFast()
+	e.rebuildAid()
 	if totalPx == 0 || totalW == 0 {
 		e.score = 1
 		return
@@ -314,6 +481,163 @@ func (e *Engine) refreshDamage() {
 		score = 1
 	}
 	e.score = score
+}
+
+// noteRevert records one "changed back" event: the pixel was accepted at
+// paintAt[pos] and is wrong again at now. The latency feeds a per-tile EMA of
+// 1/latency, so a tile that is reverted quickly scores high. Each paint counts
+// once; the timestamp is cleared until we paint that pixel again.
+func (e *Engine) noteRevert(pos int, now int64) {
+	t := e.paintAt[pos]
+	if t <= 0 {
+		return
+	}
+	e.paintAt[pos] = 0
+	if pos < 0 || pos >= len(e.posReg) {
+		return
+	}
+	r := int(e.posReg[pos])
+	if r < 0 || r >= len(e.regRev) {
+		return
+	}
+	dt := now - t
+	if dt < 0 {
+		dt = 0
+	}
+	sec := float64(dt) / float64(time.Second)
+	if sec < 1 {
+		sec = 1 // ignore same-tick noise and cap the speed at 1/s
+	}
+	sp := 1 / sec
+	if e.regRevN[r] == 0 {
+		e.regRev[r] = sp
+	} else {
+		e.regRev[r] = 0.6*e.regRev[r] + 0.4*sp
+	}
+	e.regRevN[r]++
+	e.regRevAt[r] = now
+}
+
+// updateContest decays the revert speed and marks the tiles that come back too
+// fast to keep. It deliberately looks at the latency, not at how many changes
+// happened: a busy tile that stays painted is not contested.
+func (e *Engine) updateContest(now int64) {
+	threshold := 1 / float64(revertWindow/time.Second)
+	for r := range e.regRev {
+		if e.regRevN[r] == 0 {
+			e.regFast[r] = false
+			continue
+		}
+		if dt := now - e.regRevAt[r]; dt > 0 {
+			e.regRev[r] *= math.Exp2(-float64(dt) / float64(engineRevertHalfLife))
+			e.regRevAt[r] = now
+		}
+		e.regFast[r] = e.regRevN[r] >= revertMinN && e.regRev[r] >= threshold
+	}
+}
+
+// refreshWorkFast marks the work regions that contain at least one fast tile.
+func (e *Engine) refreshWorkFast() {
+	for r := range e.workFast {
+		e.workFast[r] = false
+	}
+	if len(e.posWork) == 0 {
+		return
+	}
+	fgN := e.T.ForegroundCount()
+	if fgN > len(e.posWork) {
+		fgN = len(e.posWork)
+	}
+	for pos := 0; pos < fgN; pos++ {
+		r := int(e.posWork[pos])
+		if r < 0 || r >= len(e.workFast) {
+			continue
+		}
+		if e.regFast[int(e.posReg[pos])] {
+			e.workFast[r] = true
+		}
+	}
+}
+
+// rebuildAid pulls help into contested regions from their neighbours, and from
+// the neighbours' neighbours when the first ring has nobody free: a region that
+// is being fought over drags a token in from the surrounding areas, cascading
+// outward. Donors are only taken from regions that are currently clean and
+// quiet, so a fight never uncovers another problem area.
+func (e *Engine) rebuildAid() {
+	n := len(e.workN)
+	for _, tk := range e.Tokens {
+		if tk.Region >= 0 {
+			tk.AidRegion = -1
+		}
+	}
+	if n == 0 || len(e.workAdj) != n {
+		return
+	}
+	// One token normally owns one region; remember which token sits where.
+	tokOf := make([]int, n)
+	for i := range tokOf {
+		tokOf[i] = -1
+	}
+	for i, tk := range e.Tokens {
+		if tk.Region >= 0 && tk.Region < n && tokOf[tk.Region] < 0 {
+			tokOf[tk.Region] = i
+		}
+	}
+	budget := n / 3
+	if budget < 1 {
+		budget = 1
+	}
+	used := make([]bool, len(e.Tokens))
+	for c := 0; c < n && budget > 0; c++ {
+		if !e.workFast[c] {
+			continue
+		}
+		donor := -1
+		visited := make([]bool, n)
+		visited[c] = true
+		frontier := []int{c}
+		for depth := 0; depth < aidMaxDepth && donor < 0 && len(frontier) > 0; depth++ {
+			var next []int
+			for _, v := range frontier {
+				for _, u := range e.workAdj[v] {
+					if visited[u] {
+						continue
+					}
+					visited[u] = true
+					ti := tokOf[u]
+					if ti >= 0 && !used[ti] && !e.workFast[u] && !e.regionNeedsWork(u) {
+						donor = ti
+						break
+					}
+					next = append(next, u)
+				}
+				if donor >= 0 {
+					break
+				}
+			}
+			frontier = next
+		}
+		if donor >= 0 {
+			e.Tokens[donor].AidRegion = c
+			used[donor] = true
+			budget--
+		}
+	}
+}
+
+// regionNeedsWork reports whether a work region still has an unpainted pixel.
+func (e *Engine) regionNeedsWork(r int) bool {
+	if r < 0 || r >= len(e.workN) {
+		return false
+	}
+	start, n := e.workStart[r], e.workN[r]
+	for _, p := range e.workPos[start : start+n] {
+		if e.needsPixel(int(p)) {
+			return true
+		}
+	}
+	return false
 }
 
 // VisualScore estimates how much the board still looks like the target: the
@@ -409,6 +733,9 @@ func (e *Engine) Repartition() {
 	}
 	for _, tk := range e.Tokens {
 		tk.CaptionCrew = false
+		tk.Region = -1
+		tk.AidRegion = -1
+		tk.Scout = false
 	}
 	fgN := e.T.ForegroundCount()
 	crew := e.captionCrewSize(n)
@@ -461,6 +788,25 @@ func (e *Engine) Repartition() {
 		}
 	}
 	conv := fq - crew
+	if conv < 0 {
+		conv = 0
+	}
+	// A small scout crew roams the whole figure and patrols whatever is being
+	// reverted, instead of owning a region. Everyone left owns one region.
+	scouts := e.scoutCrewSize(n)
+	if scouts > conv-1 {
+		scouts = conv - 1
+	}
+	if scouts < 0 {
+		scouts = 0
+	}
+	workN := conv - scouts
+	if workN < 1 && conv >= 1 {
+		workN = 1
+		scouts = conv - 1
+	}
+	e.layoutWork(workN)
+	regions := len(e.workN)
 	for i, tk := range e.Tokens {
 		if i < crew {
 			tk.CaptionCrew = true
@@ -472,11 +818,22 @@ func (e *Engine) Repartition() {
 		}
 		if i < fq {
 			k := i - crew
-			if conv < 1 {
-				conv = 1
+			if k < scouts {
+				tk.Scout = true
+				tk.ChunkStart, tk.ChunkEnd = 0, 0
+				tk.ChunkBlock, tk.ChunkStride = 0, 0
+				tk.LayerStart, tk.LayerEnd = 0, fgN
+				continue
 			}
-			tk.ChunkStart = k * fgN / conv
-			tk.ChunkEnd = (k + 1) * fgN / conv
+			r := k - scouts
+			if regions > 0 {
+				r %= regions
+				tk.Region = r
+				tk.ChunkStart = e.workStart[r]
+				tk.ChunkEnd = e.workStart[r] + e.workN[r]
+			} else {
+				tk.ChunkStart, tk.ChunkEnd = 0, 0
+			}
 			tk.ChunkBlock, tk.ChunkStride = 0, 0
 			tk.LayerStart, tk.LayerEnd = 0, fgN
 			continue
@@ -489,12 +846,185 @@ func (e *Engine) Repartition() {
 	}
 }
 
+// scoutCrewSize is the number of tokens taken out of the region rotation to
+// survey contested spots. A couple of them is enough to notice a fight early
+// without starving the picture.
+func (e *Engine) scoutCrewSize(n int) int {
+	if n < 8 {
+		return 0
+	}
+	s := n / 16
+	if s < 1 {
+		s = 1
+	}
+	if s > 4 {
+		s = 4
+	}
+	return s
+}
+
+// layoutWork cuts the non-caption foreground into conv compact regions grouped
+// by the six lines. Every region is a contiguous run of one line's Hilbert
+// order, so a token stays on a single stroke and in a small area.
+func (e *Engine) layoutWork(conv int) {
+	e.workStart, e.workN, e.workPos, e.posWork = nil, nil, nil, nil
+	e.workLine, e.workAdj, e.workFast = nil, nil, nil
+	fgN := e.T.ForegroundCount()
+	if conv <= 0 || fgN == 0 {
+		return
+	}
+	var count [6]int
+	total := 0
+	var nonEmpty []int
+	for l := 0; l < 6; l++ {
+		count[l] = len(e.linePos[l])
+		total += count[l]
+		if count[l] > 0 {
+			nonEmpty = append(nonEmpty, l)
+		}
+	}
+	if total == 0 {
+		return
+	}
+	if conv > total {
+		conv = total
+	}
+	var regs [6]int
+	splitWhole := conv < len(nonEmpty)
+	if splitWhole {
+		// Fewer tokens than lines: splitting by line would leave whole lines
+		// unowned and unfillable, so cut the whole figure into conv contiguous
+		// regions instead. The token may cross lines here, which is unavoidable.
+	} else {
+		for _, l := range nonEmpty {
+			regs[l] = 1
+		}
+		rem := conv - len(nonEmpty)
+		type share struct {
+			l    int
+			num  int
+			frac float64
+		}
+		shares := make([]share, 0, len(nonEmpty))
+		used := 0
+		for _, l := range nonEmpty {
+			num := rem * count[l]
+			add := num / total
+			regs[l] += add
+			used += add
+			shares = append(shares, share{l, num, float64(num)/float64(total) - float64(add)})
+		}
+		sort.SliceStable(shares, func(i, j int) bool { return shares[i].frac > shares[j].frac })
+		for i := 0; i < rem-used && i < len(shares); i++ {
+			regs[shares[i].l]++
+		}
+	}
+	e.posWork = make([]int16, fgN)
+	for i := range e.posWork {
+		e.posWork[i] = -1
+	}
+	if splitWhole {
+		var all []int32
+		for l := 0; l < 6; l++ {
+			all = append(all, e.linePos[l]...)
+		}
+		for k := 0; k < conv; k++ {
+			s := k * len(all) / conv
+			end := (k + 1) * len(all) / conv
+			if end <= s {
+				continue
+			}
+			r := len(e.workN)
+			e.workStart = append(e.workStart, len(e.workPos))
+			e.workN = append(e.workN, end-s)
+			e.workLine = append(e.workLine, -1)
+			for _, p := range all[s:end] {
+				e.posWork[p] = int16(r)
+			}
+			e.workPos = append(e.workPos, all[s:end]...)
+		}
+		e.workFast = make([]bool, len(e.workN))
+		e.buildWorkAdjacency(fgN)
+		return
+	}
+	for l := 0; l < 6; l++ {
+		if regs[l] <= 0 || len(e.linePos[l]) == 0 {
+			continue
+		}
+		list := e.linePos[l]
+		for k := 0; k < regs[l]; k++ {
+			s := k * len(list) / regs[l]
+			end := (k + 1) * len(list) / regs[l]
+			if end <= s {
+				continue
+			}
+			r := len(e.workN)
+			e.workStart = append(e.workStart, len(e.workPos))
+			e.workN = append(e.workN, end-s)
+			e.workLine = append(e.workLine, int8(l))
+			for _, p := range list[s:end] {
+				e.posWork[p] = int16(r)
+			}
+			e.workPos = append(e.workPos, list[s:end]...)
+		}
+	}
+	e.workFast = make([]bool, len(e.workN))
+	e.buildWorkAdjacency(fgN)
+}
+
+// buildWorkAdjacency links regions whose pixels touch on the canvas (4-neighbour
+// graph). The scheduler pulls help along these links, so a fight spreads to the
+// surrounding areas instead of only the region itself.
+func (e *Engine) buildWorkAdjacency(fgN int) {
+	n := len(e.workN)
+	e.workAdj = make([][]int, n)
+	if n == 0 {
+		return
+	}
+	seen := make(map[[2]int]bool, n*4)
+	link := func(a, b int) {
+		if a < 0 || b < 0 || a >= n || b >= n || a == b {
+			return
+		}
+		if a > b {
+			a, b = b, a
+		}
+		k := [2]int{a, b}
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		e.workAdj[a] = append(e.workAdj[a], b)
+		e.workAdj[b] = append(e.workAdj[b], a)
+	}
+	for pos := 0; pos < fgN; pos++ {
+		r := int(e.posWork[pos])
+		if r < 0 {
+			continue
+		}
+		idx := e.T.Idx[pos]
+		x, y := int(idx)%e.T.W, int(idx)/e.T.W
+		for _, d := range [4][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
+			nx, ny := x+d[0], y+d[1]
+			if nx < 0 || ny < 0 || nx >= e.T.W || ny >= e.T.H {
+				continue
+			}
+			np := int(e.T.Pos[ny*e.T.W+nx])
+			if np < 0 || np >= fgN || e.inCaption(np) {
+				continue
+			}
+			link(r, int(e.posWork[np]))
+		}
+	}
+}
+
 // SetTarget swaps in a target placed at a new offset and restarts from the
 // foreground layer.
 func (e *Engine) SetTarget(t *Target) {
 	e.T = t
 	e.pendingUntil = make([]uint64, t.W*t.H)
 	e.attempted = make([]bool, len(t.Idx))
+	e.paintAt = make([]int64, len(t.Idx))
 	e.fgTokens = len(e.Tokens)
 	e.lastN = len(e.Tokens)
 	e.buildRegions()
@@ -587,6 +1117,7 @@ func (e *Engine) ObserveSonar(t *Tick) {
 	}
 	fgN := e.T.PhaseEnd
 	off := DiamondOffsets(t.R)
+	now := time.Now().UnixNano()
 	for _, s := range t.Sonars {
 		cx, cy := int(s.Center)%e.T.W, int(s.Center)/e.T.W
 		for j, d := range off {
@@ -613,6 +1144,11 @@ func (e *Engine) ObserveSonar(t *Tick) {
 			cur, known := e.B.Belief(idx)
 			if !known || cur != want {
 				continue // currently wrong, not an overwrite of our work
+			}
+			if col != want && pos < fgN {
+				// The sonar is our freshest evidence: the pixel we painted is
+				// already gone, so record how long it survived.
+				e.noteRevert(pos, now)
 			}
 			e.B.noteLive(idx, col == want)
 		}
@@ -666,12 +1202,31 @@ func (e *Engine) Step(nowUs uint64) []Paint {
 	return out
 }
 
-// choose picks the next pixel for a token: the closest missing pixel in its own
-// chunk, then the globally cheapest known-wrong pixel in its layer.
+// choose picks the next pixel for a token. A scout patrols contested spots; a
+// region token first reinforces the region it was pulled to, then its own area;
+// only when both are clean does it join the global repair auction.
 func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
 	if tk.CaptionCrew {
 		return e.chooseCaption(tk, nowUs)
 	}
+	if tk.Scout {
+		return e.chooseScout(tk, nowUs)
+	}
+	if tk.Region >= 0 {
+		if tk.AidRegion >= 0 && tk.AidRegion != tk.Region {
+			if pos, ok := e.chooseRegion(tk.AidRegion, tk, nowUs); ok {
+				return pos, true
+			}
+		}
+		if pos, ok := e.chooseRegion(tk.Region, tk, nowUs); ok {
+			return pos, true
+		}
+		if pos, ok := e.repairDamaged(tk, nowUs); ok {
+			return pos, true
+		}
+		return e.chooseLayer(tk, nowUs)
+	}
+	// Legacy contiguous chunk (non-layered targets).
 	it := tk.chunkIter()
 	if tk.HasBrush {
 		bestPos := int32(-1)
@@ -710,6 +1265,89 @@ func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
 			return int32(pos), true
 		}
 	}
+	// A token whose own chunk is clean first restores the heaviest tile that
+	// already looks broken: holes in the outline destroy the silhouette, while
+	// stray wrong pixels in flat areas barely change what the picture reads as.
+	if tk.LayerStart < e.T.ForegroundCount() {
+		if pos, ok := e.repairDamaged(tk, nowUs); ok {
+			return pos, true
+		}
+	}
+	return e.chooseLayer(tk, nowUs)
+}
+
+// chooseRegion picks the closest missing pixel inside one work region.
+func (e *Engine) chooseRegion(r int, tk *Token, nowUs uint64) (int32, bool) {
+	if r < 0 || r >= len(e.workN) {
+		return -1, false
+	}
+	start, n := e.workStart[r], e.workN[r]
+	bestPos := int32(-1)
+	bestDist := 0
+	for _, p := range e.workPos[start : start+n] {
+		pos := int(p)
+		idx := e.T.Idx[pos]
+		if e.pendingUntil[idx] > nowUs {
+			continue
+		}
+		if !e.needsPixel(pos) {
+			continue
+		}
+		if !tk.HasBrush {
+			return int32(pos), true
+		}
+		d := manhattan(tk.BrushIdx, idx, e.T.W)
+		if bestPos < 0 || d < bestDist {
+			bestPos, bestDist = int32(pos), d
+		}
+	}
+	return bestPos, bestPos >= 0
+}
+
+// chooseScout patrols the regions that are being reverted fastest, then sweeps
+// the rest of the figure. Painting a probe also makes the server report a sonar
+// diamond around it, which is how a disputed spot is surveyed.
+func (e *Engine) chooseScout(tk *Token, nowUs uint64) (int32, bool) {
+	bestPos := int32(-1)
+	bestDist := 0
+	scan := func(r int) bool {
+		start, n := e.workStart[r], e.workN[r]
+		for _, p := range e.workPos[start : start+n] {
+			pos := int(p)
+			idx := e.T.Idx[pos]
+			if e.pendingUntil[idx] > nowUs || !e.needsPixel(pos) {
+				continue
+			}
+			if !tk.HasBrush {
+				bestPos = int32(pos)
+				return true
+			}
+			d := manhattan(tk.BrushIdx, idx, e.T.W)
+			if bestPos < 0 || d < bestDist {
+				bestPos, bestDist = int32(pos), d
+			}
+		}
+		return false
+	}
+	for r := range e.workN {
+		if e.workFast[r] && scan(r) {
+			return bestPos, true
+		}
+	}
+	if bestPos >= 0 {
+		return bestPos, true
+	}
+	for r := range e.workN {
+		if !e.workFast[r] && scan(r) {
+			return bestPos, true
+		}
+	}
+	return bestPos, bestPos >= 0
+}
+
+// chooseLayer is the cheapest absent pixel of the token's layer. It is the last
+// resort after the owned region and the damage auction are clean.
+func (e *Engine) chooseLayer(tk *Token, nowUs uint64) (int32, bool) {
 	bestPos := int32(-1)
 	bestCost := uint64(math.MaxUint64)
 	start, end := tk.LayerStart, tk.LayerEnd
@@ -718,14 +1356,6 @@ func (e *Engine) choose(tk *Token, nowUs uint64) (int32, bool) {
 	}
 	if end > e.T.Len() {
 		end = e.T.Len()
-	}
-	// A token whose own chunk is clean first restores the heaviest tile that
-	// already looks broken: holes in the outline destroy the silhouette, while
-	// stray wrong pixels in flat areas barely change what the picture reads as.
-	if start < e.T.ForegroundCount() {
-		if pos, ok := e.repairDamaged(tk, nowUs); ok {
-			return pos, true
-		}
 	}
 	for pos := start; pos < end; pos++ {
 		if e.inCaption(pos) {
@@ -820,6 +1450,7 @@ func (e *Engine) OnResult(tk *Token, idx uint32, status uint8, value uint32, now
 		if e.T != nil {
 			if pos := int(e.T.Pos[idx]); pos >= 0 && pos < len(e.attempted) {
 				e.attempted[pos] = true
+				e.paintAt[pos] = time.Now().UnixNano()
 			}
 		}
 	case StatusCooling:

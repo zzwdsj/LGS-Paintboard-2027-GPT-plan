@@ -4,6 +4,7 @@ import (
 	"io"
 	"log"
 	"testing"
+	"time"
 )
 
 func TestEngineFillsChunk(t *testing.T) {
@@ -487,7 +488,8 @@ func TestRepairPrefersHeavierDamagedRegion(t *testing.T) {
 		t.Fatalf("damaged flags heavy=%v light=%v", e.damaged[heavy], e.damaged[light])
 	}
 	// Park the brush next to the light tile so distance cannot decide the pick,
-	// and leave the token without a chunk so only the repair path remains.
+	// and leave the token without a region so only the repair path remains.
+	tok.Region, tok.AidRegion = -1, -1
 	tok.ChunkStart, tok.ChunkEnd = 0, 0
 	tok.LayerStart, tok.LayerEnd = 0, tgt.Len()
 	tok.HasBrush = true
@@ -568,5 +570,162 @@ func TestCaptionCrewOwnsCaption(t *testing.T) {
 		if tgt.InCaption(int(idx)%w, int(idx)/w) {
 			t.Fatalf("regular token %d trespassed into the caption", tk.Slot)
 		}
+	}
+}
+
+// TestSixLinesAndWorkRegionsCoverForeground checks the six-line partition and
+// the per-token work regions: every non-caption foreground pixel belongs to
+// exactly one line and one region, a region stays inside its line, and every
+// region token owns a distinct region while the scout crew stays free.
+func TestSixLinesAndWorkRegionsCoverForeground(t *testing.T) {
+	const w, h = 30, 30
+	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
+	inFG := func(x, y int) bool { return x >= 4 && x < 26 && y >= 4 && y < 26 }
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, inFG(x, y) },
+		func(x, y int) (uint32, bool) { return bgCol, !inFG(x, y) },
+	)
+	b := NewBoard(w, h)
+	var toks []*Token
+	for i := 0; i < 16; i++ {
+		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	fgN := tgt.PhaseEnd
+	lineSeen := make([]int, fgN)
+	for l := 0; l < 6; l++ {
+		if len(e.linePos[l]) == 0 {
+			t.Fatalf("line %d is empty", l)
+		}
+		for _, p := range e.linePos[l] {
+			if p < 0 || int(p) >= fgN {
+				t.Fatalf("line %d has out-of-range pos %d", l, p)
+			}
+			lineSeen[p]++
+			if int(e.lineOf[p]) != l {
+				t.Fatalf("pos %d listed under line %d but lineOf=%d", p, l, e.lineOf[p])
+			}
+		}
+	}
+	for pos := 0; pos < fgN; pos++ {
+		if lineSeen[pos] != 1 {
+			t.Fatalf("pos %d belongs to %d lines", pos, lineSeen[pos])
+		}
+	}
+	regions := len(e.workN)
+	if regions != 15 {
+		t.Fatalf("got %d work regions, want 15 (16 tokens minus one scout)", regions)
+	}
+	regSeen := make([]int, fgN)
+	for r := 0; r < regions; r++ {
+		line := int(e.workLine[r])
+		for _, p := range e.workPos[e.workStart[r] : e.workStart[r]+e.workN[r]] {
+			if int(p) < 0 || int(p) >= fgN {
+				t.Fatalf("region %d has out-of-range pos %d", r, p)
+			}
+			regSeen[p]++
+			if line >= 0 && int(e.lineOf[p]) != line {
+				t.Fatalf("region %d crosses lines: pos %d is line %d, want %d", r, p, e.lineOf[p], line)
+			}
+		}
+	}
+	for pos := 0; pos < fgN; pos++ {
+		if regSeen[pos] != 1 {
+			t.Fatalf("pos %d belongs to %d regions", pos, regSeen[pos])
+		}
+	}
+	perRegion := make(map[int]int, regions)
+	scouts := 0
+	for _, tk := range toks {
+		if tk.Scout {
+			scouts++
+			if tk.Region != -1 {
+				t.Fatalf("scout owns region %d", tk.Region)
+			}
+			continue
+		}
+		if tk.Region >= 0 {
+			perRegion[tk.Region]++
+		}
+	}
+	if scouts != 1 {
+		t.Fatalf("got %d scouts, want 1", scouts)
+	}
+	if len(perRegion) != regions {
+		t.Fatalf("tokens own %d regions, want %d", len(perRegion), regions)
+	}
+	for r, c := range perRegion {
+		if c != 1 {
+			t.Fatalf("region %d owned by %d tokens", r, c)
+		}
+	}
+}
+
+// TestFastRevertPullsNeighbourHelp checks that a region whose pixels are
+// changed back within a second is flagged contested and that a token from a
+// neighbouring, quiet region is pulled into it.
+func TestFastRevertPullsNeighbourHelp(t *testing.T) {
+	const w, h = 30, 30
+	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
+	inFG := func(x, y int) bool { return x >= 4 && x < 26 && y >= 4 && y < 26 }
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, inFG(x, y) },
+		func(x, y int) (uint32, bool) { return bgCol, !inFG(x, y) },
+	)
+	b := NewBoard(w, h)
+	var toks []*Token
+	for i := 0; i < 16; i++ {
+		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	fgN := tgt.PhaseEnd
+	for pos := 0; pos < fgN; pos++ {
+		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
+	}
+	start, n := e.workStart[0], e.workN[0]
+	if n < 2 {
+		t.Fatalf("region 0 only has %d pixels", n)
+	}
+	now := time.Now().UnixNano()
+	for _, p := range e.workPos[start : start+n] {
+		pos := int(p)
+		b.applyObs(tgt.Idx[pos], RGBA(9, 9, 9), 200)
+		e.attempted[pos] = true
+		e.paintAt[pos] = now - int64(time.Second)
+	}
+	e.refreshDamage()
+	if !e.workFast[0] {
+		t.Fatalf("region 0 not marked contested: revN=%v rev=%v", e.regRevN, e.regRev)
+	}
+	owner := -1
+	for i, tk := range toks {
+		if tk.Region == 0 {
+			owner = i
+		}
+	}
+	donor := -1
+	for i, tk := range toks {
+		if i != owner && tk.Region >= 0 && tk.AidRegion == 0 {
+			donor = i
+			break
+		}
+	}
+	if donor < 0 {
+		t.Fatal("no neighbouring token was pulled into the contested region")
+	}
+}
+
+// TestBoardMeasuresRevertSpeed checks the placement-side signal: two foreign
+// changes at the same pixel close together mean the spot is changed back fast.
+func TestBoardMeasuresRevertSpeed(t *testing.T) {
+	b := NewBoard(40, 40)
+	idx := uint32(5*40 + 5)
+	b.bumpHeat(idx, RGBA(1, 2, 3))
+	b.bumpHeat(idx, RGBA(4, 5, 6))
+	if n := b.RevertSamples(0, 0, 40, 40); n != 1 {
+		t.Fatalf("revert samples = %d, want 1", n)
+	}
+	if risk := b.RevertRisk(0, 0, 40, 40); risk <= 0 {
+		t.Fatalf("revert risk = %.3f, want > 0", risk)
 	}
 }

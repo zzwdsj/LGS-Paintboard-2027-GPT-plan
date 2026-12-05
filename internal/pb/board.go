@@ -56,7 +56,24 @@ type Board struct {
 	liveBad []uint32 // sonar saw a previously-correct pixel overwritten
 	liveOK  []uint32 // sonar confirmed a previously-correct pixel
 	seen    bool     // first snapshot was taken as the baseline, not as activity
+
+	// revert measures how fast a foreign change is changed back, per heat tile.
+	// chgAt is the last change time per pixel; rev is a decayed EMA of 1/latency
+	// and revN its sample count. This is the placement signal: a tile whose
+	// changes are undone immediately is contested even if it is not "busy".
+	chgAt []int64
+	rev   []float64
+	revN  []int
+	revAt []int64
 }
+
+// revertHalfLife is how quickly the revert-speed estimate forgets old fights.
+// revertMaxGap ignores a pair of changes that are too far apart to be a revert.
+const (
+	revertHalfLife = 3 * time.Minute
+	revertMaxGap   = 10 * time.Minute
+	revertSat      = 1.0 / 20.0 // 1/s that maps to ~63% risk
+)
 
 // NewBoard creates an empty board of the given size.
 func NewBoard(w, h int) *Board {
@@ -72,6 +89,10 @@ func NewBoard(w, h int) *Board {
 	b.heatH = (h + heatTile - 1) / heatTile
 	b.act = make([]float64, b.heatW*b.heatH)
 	b.actN = make([]int64, b.heatW*b.heatH)
+	b.chgAt = make([]int64, n)
+	b.rev = make([]float64, b.heatW*b.heatH)
+	b.revN = make([]int, b.heatW*b.heatH)
+	b.revAt = make([]int64, b.heatW*b.heatH)
 	b.liveBad = make([]uint32, b.heatW*b.heatH)
 	b.liveOK = make([]uint32, b.heatW*b.heatH)
 	return b
@@ -102,8 +123,108 @@ func (b *Board) bumpHeat(idx uint32, col uint32) {
 	}
 	i := b.heatIdx(idx)
 	now := time.Now().UnixNano()
+	// A second foreign change at a pixel measures how long the previous change
+	// survived. Short gaps mean the area is being changed back immediately, which
+	// is what actually makes a spot unwinnable.
+	if int(idx) < len(b.chgAt) {
+		if prev := b.chgAt[idx]; prev > 0 {
+			if dt := now - prev; dt > 0 && dt <= int64(revertMaxGap) {
+				sec := float64(dt) / float64(time.Second)
+				if sec < 1 {
+					sec = 1
+				}
+				sp := 1 / sec
+				if b.revN[i] == 0 {
+					b.rev[i] = sp
+				} else {
+					b.rev[i] = 0.6*b.revertAt(i, now) + 0.4*sp
+				}
+				b.revN[i]++
+				b.revAt[i] = now
+			}
+		}
+		b.chgAt[idx] = now
+	}
 	b.act[i] = b.activityAt(i, now) + 1
 	b.actN[i] = now
+}
+
+// revertAt returns the decayed revert speed (1/s) of a heat tile at now.
+func (b *Board) revertAt(i int, now int64) float64 {
+	if i < 0 || i >= len(b.rev) {
+		return 0
+	}
+	v := b.rev[i]
+	if v == 0 {
+		return 0
+	}
+	dt := now - b.revAt[i]
+	if dt <= 0 {
+		return v
+	}
+	return v * math.Exp2(-float64(dt)/float64(revertHalfLife))
+}
+
+// RevertRisk averages, over a rectangle, how quickly changes there are changed
+// back. 0 means changes stick; 1 means every change is undone almost at once.
+// Unlike the repaint heat it does not care how many changes happened, only how
+// long each one survived.
+func (b *Board) RevertRisk(x, y, w, h int) float64 {
+	if w <= 0 || h <= 0 || b.heatW == 0 {
+		return 0
+	}
+	tx0, tx1 := x/heatTile, (x+w-1)/heatTile
+	ty0, ty1 := y/heatTile, (y+h-1)/heatTile
+	clamp := func(v, lo, hi int) int {
+		if v < lo {
+			return lo
+		}
+		if v > hi {
+			return hi
+		}
+		return v
+	}
+	tx0, tx1 = clamp(tx0, 0, b.heatW-1), clamp(tx1, 0, b.heatW-1)
+	ty0, ty1 = clamp(ty0, 0, b.heatH-1), clamp(ty1, 0, b.heatH-1)
+	now := time.Now().UnixNano()
+	sum, n := 0.0, 0
+	for ty := ty0; ty <= ty1; ty++ {
+		for tx := tx0; tx <= tx1; tx++ {
+			i := ty*b.heatW + tx
+			if b.revN[i] == 0 {
+				n++
+				continue
+			}
+			sum += 1 - math.Exp(-b.revertAt(i, now)/revertSat)
+			n++
+		}
+	}
+	if n == 0 {
+		return 0
+	}
+	return sum / float64(n)
+}
+
+// RevertSamples reports how much revert evidence a rectangle has.
+func (b *Board) RevertSamples(x, y, w, h int) int {
+	if w <= 0 || h <= 0 || b.heatW == 0 {
+		return 0
+	}
+	tx0, tx1 := x/heatTile, (x+w-1)/heatTile
+	ty0, ty1 := y/heatTile, (y+h-1)/heatTile
+	total := 0
+	for ty := ty0; ty <= ty1; ty++ {
+		if ty < 0 || ty >= b.heatH {
+			continue
+		}
+		for tx := tx0; tx <= tx1; tx++ {
+			if tx < 0 || tx >= b.heatW {
+				continue
+			}
+			total += b.revN[ty*b.heatW+tx]
+		}
+	}
+	return total
 }
 
 // activityAt returns the time-decayed repaint counter of a heat tile at now.
