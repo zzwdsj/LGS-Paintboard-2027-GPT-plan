@@ -200,6 +200,15 @@ func BuildTargetWithCaption(w, h int, path, rectRaw, colorRaw, bgRaw string, sca
 // captionScale multiplies that size, so the line keeps the same proportion to
 // the badge at every size while the admin can still tune the on-canvas text.
 func BuildTargetWithCaptionScale(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64, xOff, yOff, halo int, caption string, captionScale float64) (*pb.Target, error) {
+	return BuildTargetWithCaptionFootprint(w, h, path, rectRaw, colorRaw, bgRaw, scale, xOff, yOff, halo, caption, captionScale, 0)
+}
+
+// BuildTargetWithCaptionFootprint is BuildTargetWithCaptionScale with an extra
+// limit: when maxFootprint is positive, the caption font is shrunk (or dropped
+// entirely) so the whole drawing — badge plus four-sided text — stays inside a
+// maxFootprint × maxFootprint square. This lets the token ladder cap the visible
+// size rather than only the badge itself.
+func BuildTargetWithCaptionFootprint(w, h int, path, rectRaw, colorRaw, bgRaw string, scale float64, xOff, yOff, halo int, caption string, captionScale float64, maxFootprint int) (*pb.Target, error) {
 	if strings.TrimSpace(path) == "" && strings.TrimSpace(rectRaw) == "" {
 		return nil, errors.New("provide -target <image> or -rect x,y,w,h")
 	}
@@ -310,7 +319,7 @@ func BuildTargetWithCaptionScale(w, h int, path, rectRaw, colorRaw, bgRaw string
 	x0, y0, x1, y1, ok := maskBounds(mask, w, h)
 	var capRects [][4]int
 	if ok && caption != "" {
-		boxes, drawn := drawCaptions(grid, mask, w, h, x0, y0, x1, y1, caption, captionScale)
+		boxes, drawn := drawCaptions(grid, mask, w, h, x0, y0, x1, y1, caption, captionScale, maxFootprint)
 		// The caption is white like the badge, so it needs the same dark ring to
 		// be visible on the white canvas before the plate is painted.
 		addHalo(grid, mask, w, h, halo, haloCol)
@@ -459,7 +468,7 @@ func layoutCaption(text string) ([]captionGlyph, int) {
 // and right (top to bottom). fontScale multiplies the glyph size, so the admin
 // can tune the on-canvas text independently of the badge. A side is skipped
 // when the board has no room for it.
-func drawCaptions(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text string, fontScale float64) ([]captionBox, bool) {
+func drawCaptions(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text string, fontScale float64, maxFootprint int) ([]captionBox, bool) {
 	text = strings.TrimSpace(text)
 	if text == "" || x1 <= x0 || y1 <= y0 {
 		return nil, false
@@ -472,6 +481,10 @@ func drawCaptions(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text str
 		return nil, false
 	}
 	figW, figH := x1-x0, y1-y0
+	figMax := figW
+	if figH > figMax {
+		figMax = figH
+	}
 	white := pb.RGBA(255, 255, 255)
 	var boxes []captionBox
 
@@ -497,6 +510,22 @@ func drawCaptions(grid []uint32, mask []bool, w, h, x0, y0, x1, y1 int, text str
 		}
 		if cell < 1 {
 			return 0
+		}
+		// Keep the whole ring of text inside maxFootprint: the line itself plus
+		// the gap and glyph block on the opposite sides must fit the square.
+		if maxFootprint > 0 {
+			if maxFootprint <= figMax {
+				return 0
+			}
+			if lim := maxFootprint / (cols + 12); lim < cell {
+				cell = lim
+			}
+			if lim := (maxFootprint - figMax) / 12; lim < cell {
+				cell = lim
+			}
+			if cell < 1 {
+				return 0
+			}
 		}
 		return cell
 	}

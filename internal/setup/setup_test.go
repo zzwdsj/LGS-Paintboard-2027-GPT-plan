@@ -124,7 +124,7 @@ func TestCaptionDrawsOnAllFourSides(t *testing.T) {
 	draw := func(figW, figH int, fontScale float64) []captionBox {
 		grid := make([]uint32, w*h)
 		mask := make([]bool, w*h)
-		boxes, ok := drawCaptions(grid, mask, w, h, 100, 100, 100+figW, 100+figH, TestCaption, fontScale)
+		boxes, ok := drawCaptions(grid, mask, w, h, 100, 100, 100+figW, 100+figH, TestCaption, fontScale, 0)
 		if !ok || len(boxes) != 4 {
 			t.Fatalf("fig %dx%d scale %.1f: boxes=%d ok=%v, want 4", figW, figH, fontScale, len(boxes), ok)
 		}

@@ -157,11 +157,12 @@ func run() error {
 	}
 	// Rebuilding is always available so the test-phase caption can be dropped
 	// when the official event starts and later resizes keep the same shape.
-	cfg.Rebuild = func(scale float64, x, y int) (*pb.Target, error) {
-		return setup.BuildTargetWithCaptionScale(w, h, *target, *rectRaw, *colorRaw, *bgRaw, scale, x, y, *halo, captionNow(), captionScaleNow())
+	cfg.Rebuild = func(scale float64, x, y, maxFootprint int) (*pb.Target, error) {
+		return setup.BuildTargetWithCaptionFootprint(w, h, *target, *rectRaw, *colorRaw, *bgRaw, scale, x, y, *halo, captionNow(), captionScaleNow(), maxFootprint)
 	}
 	cfg.Scale = *scale
 	cfg.MaxScale = *maxScale
+	cfg.AutoSize = sizing
 	if autoPlace {
 		cfg.MoveEvery = *move
 		cfg.MoveBadRatio = *moveBad

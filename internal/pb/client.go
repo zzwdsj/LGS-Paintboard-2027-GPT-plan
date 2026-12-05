@@ -79,19 +79,25 @@ type Config struct {
 
 	// Rebuild rebuilds the target at a scale and top-left offset. When set
 	// together with MoveEvery, the bot automatically relocates the picture when
-	// the current area keeps being overwritten. When PxPerToken is positive the
-	// bot also re-sizes the picture to match the number of tokens.
-	Rebuild      func(scale float64, x, y int) (*Target, error)
+	// the current area keeps being overwritten. When AutoSize is set the bot also
+	// re-sizes the picture to the fixed token ladder. maxFootprint, when positive,
+	// is the largest square the whole drawing (badge plus captions) may occupy.
+	Rebuild      func(scale float64, x, y, maxFootprint int) (*Target, error)
 	MoveEvery    time.Duration // 0 disables automatic relocation
 	MoveBadRatio float64       // overwrite ratio that triggers a move
 	MoveStep     int           // placement search grid step in pixels
 	MoveMargin   int           // placement margin from the board edge
 
+	// AutoSize enables the token ladder: the target is rebuilt whenever the
+	// active token count crosses a size step. PxPerToken still informs placement
+	// scoring but is no longer required to enable sizing.
+	AutoSize bool
+
 	// Token-count based sizing. Scale is the initial image scale (below 1
 	// shrinks the source), PxPerToken the number of foreground pixels one token
 	// can hold, and MaxScale a hard upper bound. Resizes are rare by design: the
-	// token count must settle and a large change must be needed before the
-	// target is rebuilt.
+	// token count must settle and the step must change before the target is
+	// rebuilt.
 	Scale      float64
 	PxPerToken int
 	MaxScale   float64
@@ -138,6 +144,7 @@ type Bot struct {
 	resizes     int
 	nextResize  time.Time
 	sizePending bool // the first sizing pass still has to run; hold paints back
+	sizeTier    int  // footprint step (px) of the last sizing pass, -1 if unknown
 }
 
 const (
@@ -161,13 +168,19 @@ const (
 	strictMoveRadius = 140
 
 	// Token-count sizing is deliberately slow. A resize resets all progress,
-	// so the token count must be stable for tokenSettle, resizes are at least
-	// resizeCooldown apart, and at most maxResizes are performed per run.
+	// so the token count must be stable for tokenSettle and resizes are at least
+	// resizeCooldown apart. The step comparison keeps the bot from rebuilding
+	// once it already sits on the right step, so no hard per-run budget is
+	// needed.
 	resizeCheckEvery = 30 * time.Second
 	tokenSettle      = 3 * time.Minute
 	resizeCooldown   = 10 * time.Minute
 	maxResizes       = 3
 	resizeMinRatio   = 1.5
+
+	// badgeFitRatio leaves room around the badge for the four-sided caption so
+	// the whole drawing, not just the image, stays inside the size step.
+	badgeFitRatio = 0.92
 
 	// minScale stops the automatic shrink before the picture becomes a few
 	// unreadable pixels. The image may be scaled below its source size when
@@ -235,7 +248,8 @@ func New(cfg Config) *Bot {
 		b.cfg.CaptionScale = 1
 	}
 	b.scale = b.cfg.Scale
-	b.sizePending = cfg.Rebuild != nil && cfg.PxPerToken > 0
+	b.sizePending = cfg.AutoSize && cfg.Rebuild != nil
+	b.sizeTier = -1
 	b.lastToken = time.Now()
 	b.nextResize = time.Now().Add(resizeCheckEvery)
 	b.bySlot = make(map[uint16]*Token)
@@ -830,14 +844,15 @@ func (b *Bot) maybeRelocate(initial bool) {
 			return
 		}
 	}
+	var tgt *Target
 	scale := b.scale
-	if initial && area > 0 {
+	var err error
+	if b.cfg.AutoSize {
 		// The first placement uses the fixed size step for the token count.
-		if s := b.scaleForTokensLocked(len(b.toks)); s > 0 {
-			scale = s
-		}
+		tgt, scale, err = b.buildSizedLocked(len(b.toks), p.X, p.Y)
+	} else {
+		tgt, err = b.cfg.Rebuild(scale, p.X, p.Y, 0)
 	}
-	tgt, err := b.cfg.Rebuild(scale, p.X, p.Y)
 	if err != nil {
 		b.log.Printf("place: rebuild at (%d,%d) scale %.2f: %v", p.X, p.Y, scale, err)
 		return
@@ -867,6 +882,9 @@ func (b *Bot) maybeRelocate(initial bool) {
 		b.moveStreak++
 	}
 	b.scale = scale
+	if b.cfg.AutoSize {
+		b.sizeTier = SideForTokens(len(b.toks))
+	}
 	b.tgt = tgt
 	b.eng.SetTarget(tgt)
 	b.board.ResetLive()
@@ -906,10 +924,10 @@ func (b *Bot) foregroundProgressLocked() (done, total int) {
 	return done, end
 }
 
-// scaleForTokensLocked returns the scale that draws the picture at the fixed
-// size step for the active token count. The longer source side maps onto the
-// step, so the result is one of a few known sizes and never exceeds 200 px.
-// The caller must hold b.mu.
+// scaleForTokensLocked returns the scale that draws the badge at the fixed size
+// step for the active token count. The longer source side maps onto a share of
+// the step, leaving room for the caption ring, so the whole drawing stays within
+// the step and never exceeds 200 px. The caller must hold b.mu.
 func (b *Bot) scaleForTokensLocked(n int) float64 {
 	if b.tgt == nil || b.tgt.SrcW <= 0 || b.tgt.SrcH <= 0 {
 		return b.scale
@@ -918,7 +936,7 @@ func (b *Bot) scaleForTokensLocked(n int) float64 {
 	if b.tgt.SrcH > long {
 		long = b.tgt.SrcH
 	}
-	s := float64(SideForTokens(n)) / float64(long)
+	s := float64(SideForTokens(n)) * badgeFitRatio / float64(long)
 	maxFit := float64(b.board.W) / float64(b.tgt.SrcW)
 	if v := float64(b.board.H) / float64(b.tgt.SrcH); v < maxFit {
 		maxFit = v
@@ -947,6 +965,77 @@ func (b *Bot) renderedSideAt(scale float64) int {
 	return int(math.Round(float64(long) * scale))
 }
 
+// drawingSide is the longer side of the whole foreground, captions included.
+func drawingSide(t *Target) int {
+	if t == nil {
+		return 0
+	}
+	x0, y0, x1, y1, ok := t.ForegroundBounds()
+	if !ok {
+		return 0
+	}
+	w, h := x1-x0, y1-y0
+	if h > w {
+		w = h
+	}
+	return w
+}
+
+// clampOffsetLocked keeps the top-left corner on the board at a scale. The
+// caller must hold b.mu.
+func (b *Bot) clampOffsetLocked(offX, offY int, scale float64) (int, int) {
+	if b.tgt == nil {
+		return offX, offY
+	}
+	if maxX := b.board.W - int(math.Round(float64(b.tgt.SrcW)*scale)); offX > maxX {
+		offX = maxX
+	}
+	if maxY := b.board.H - int(math.Round(float64(b.tgt.SrcH)*scale)); offY > maxY {
+		offY = maxY
+	}
+	if offX < 0 {
+		offX = 0
+	}
+	if offY < 0 {
+		offY = 0
+	}
+	return offX, offY
+}
+
+// buildSizedLocked rebuilds the target at the size step for n tokens. The step
+// caps the whole drawing, so when the captions still push it past the step the
+// badge is shrunk and rebuilt until everything fits. The caller must hold b.mu.
+func (b *Bot) buildSizedLocked(n, offX, offY int) (*Target, float64, error) {
+	tier := SideForTokens(n)
+	scale := b.scaleForTokensLocked(n)
+	for attempt := 0; attempt < 4; attempt++ {
+		x, y := b.clampOffsetLocked(offX, offY, scale)
+		tgt, err := b.cfg.Rebuild(scale, x, y, tier)
+		if err != nil {
+			return nil, scale, err
+		}
+		if tgt.W != b.board.W || tgt.H != b.board.H {
+			return nil, scale, fmt.Errorf("rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
+		}
+		if side := drawingSide(tgt); side > tier {
+			next := math.Round(scale*float64(tier)/float64(side)*100) / 100
+			if next >= scale {
+				next = math.Round((scale-0.01)*100) / 100
+			}
+			if next < minScale {
+				next = minScale
+			}
+			if next <= 0 || next == scale {
+				break
+			}
+			scale = next
+			continue
+		}
+		return tgt, scale, nil
+	}
+	return nil, scale, fmt.Errorf("drawing does not fit the %d px step", tier)
+}
+
 // tokenAreaLocked is the raw token capacity in foreground pixels. It is zero
 // when automatic sizing is disabled or no token is active. The caller must hold
 // b.mu.
@@ -965,10 +1054,11 @@ func (b *Bot) tokenAreaLocked() float64 {
 	return float64(n * px)
 }
 
-// maybeResize re-sizes the picture when the token count no longer matches it.
-// A resize discards all progress, so it only happens after the token count has
-// been stable for a while, at most once per resizeCooldown, and only when the
-// new size differs enough to justify the cost.
+// maybeResize re-sizes the picture when the token count moves to a different
+// size step. A resize discards all progress, so it only happens after the token
+// count has been stable for a while and at most once per resizeCooldown. Once
+// the drawing already sits on the right step nothing happens, so no hard
+// per-run budget is needed.
 func (b *Bot) maybeResize() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -977,7 +1067,7 @@ func (b *Bot) maybeResize() {
 		return
 	}
 	b.nextResize = now.Add(resizeCheckEvery)
-	if b.cfg.Rebuild == nil || b.cfg.PxPerToken <= 0 || b.tgt == nil || b.eng == nil {
+	if !b.cfg.AutoSize || b.cfg.Rebuild == nil || b.tgt == nil || b.eng == nil {
 		return
 	}
 	// The first pass runs once, before any paint is committed, so it may ignore
@@ -994,6 +1084,10 @@ func (b *Bot) maybeResize() {
 	if n == 0 || b.tgt.SrcW <= 0 || b.tgt.SrcH <= 0 {
 		return
 	}
+	tier := SideForTokens(n)
+	if tier == b.sizeTier {
+		return
+	}
 	settle := tokenSettle
 	if b.strict {
 		// Official rules: a rebuild throws away a tenth of the achievable
@@ -1001,9 +1095,6 @@ func (b *Bot) maybeResize() {
 		settle *= 2
 	}
 	if !pending && time.Since(b.lastToken) < settle {
-		return
-	}
-	if b.resizes >= maxResizes {
 		return
 	}
 	if !pending && b.resizes > 0 && time.Since(b.lastResize) < resizeCooldown {
@@ -1017,49 +1108,28 @@ func (b *Bot) maybeResize() {
 	if fgCur <= 0 {
 		return
 	}
-	// Size follows the token count through a short ladder of fixed steps rather
-	// than a continuous fit, so the picture only takes a few known sizes.
-	best := b.scaleForTokensLocked(n)
-	if b.renderedSideAt(cur) == b.renderedSideAt(best) {
-		return
-	}
 	done, total := b.foregroundProgressLocked()
 	if total > 0 {
 		progress := float64(done) / float64(total)
-		if best > cur && progress >= 0.2 {
+		curSide := drawingSide(b.tgt)
+		if tier > curSide && progress >= 0.2 {
 			return // do not throw away visible progress just to enlarge
 		}
-		if progress >= winningRatio {
-			return // nearly finished: a rebuild would waste more than it saves
+		if tier <= curSide && progress >= winningRatio {
+			return // shrinking a nearly finished picture wastes more than it saves
 		}
 	}
-	offX, offY := b.tgt.OffX, b.tgt.OffY
-	if maxX := b.board.W - int(math.Round(float64(b.tgt.SrcW)*best)); offX > maxX {
-		offX = maxX
-	}
-	if maxY := b.board.H - int(math.Round(float64(b.tgt.SrcH)*best)); offY > maxY {
-		offY = maxY
-	}
-	if offX < 0 {
-		offX = 0
-	}
-	if offY < 0 {
-		offY = 0
-	}
-	tgt, err := b.cfg.Rebuild(best, offX, offY)
+	tgt, best, err := b.buildSizedLocked(n, b.tgt.OffX, b.tgt.OffY)
 	if err != nil {
-		b.log.Printf("resize: rebuild scale %.2f at (%d,%d): %v", best, offX, offY, err)
+		b.log.Printf("resize: %v", err)
 		return
 	}
-	if tgt.W != b.board.W || tgt.H != b.board.H {
-		b.log.Printf("resize: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
-		return
-	}
-	b.log.Printf("resize: scale %.2f -> %.2f (%d tokens, side %d px, fg %d -> %d px)", cur, best, n, b.renderedSideAt(best), fgCur, tgt.ForegroundCount())
+	b.log.Printf("resize: scale %.2f -> %.2f (%d tokens, side %d px, fg %d -> %d px)", cur, best, n, tier, fgCur, tgt.ForegroundCount())
 	b.tgt = tgt
 	b.eng.SetTarget(tgt)
 	b.board.ResetLive()
 	b.scale = best
+	b.sizeTier = tier
 	b.lastResize = time.Now()
 	b.resizes++
 	b.badStreak, b.moveStreak = 0, 0
@@ -1108,8 +1178,15 @@ func (b *Bot) ForceRelocate() bool {
 		b.log.Printf("force-relocate: logo already at the best spot (%d,%d)", x0, y0)
 		return false
 	}
-	scale := b.scaleForTokensLocked(len(b.toks))
-	tgt, err := b.cfg.Rebuild(scale, p.X, p.Y)
+	var tgt *Target
+	var scale float64
+	var err error
+	if b.cfg.AutoSize {
+		tgt, scale, err = b.buildSizedLocked(len(b.toks), p.X, p.Y)
+	} else {
+		scale = b.scale
+		tgt, err = b.cfg.Rebuild(scale, p.X, p.Y, 0)
+	}
 	if err != nil {
 		b.log.Printf("force-relocate: rebuild at (%d,%d) scale %.2f: %v", p.X, p.Y, scale, err)
 		return false
@@ -1120,6 +1197,10 @@ func (b *Bot) ForceRelocate() bool {
 	}
 	b.log.Printf("force-relocate: logo (%d,%d) -> (%d,%d), scale %.2f", x0, y0, p.X, p.Y, scale)
 	b.tgt = tgt
+	if b.cfg.AutoSize {
+		b.scale = scale
+		b.sizeTier = SideForTokens(len(b.toks))
+	}
 	if b.eng != nil {
 		b.eng.SetTarget(tgt)
 	}
@@ -1137,13 +1218,13 @@ func (b *Bot) ForceRelocate() bool {
 	return true
 }
 
-// ForceResize rebuilds the picture right now at the size the current tokens and
-// surrounding terrain can sustain, ignoring the settle period, cooldown and
-// resize budget. It reports whether the picture was rebuilt.
+// ForceResize rebuilds the picture right now at the size step for the current
+// token count, ignoring the settle period and cooldown. It reports whether the
+// picture was rebuilt.
 func (b *Bot) ForceResize() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.cfg.Rebuild == nil || b.cfg.PxPerToken <= 0 || b.tgt == nil {
+	if !b.cfg.AutoSize || b.cfg.Rebuild == nil || b.tgt == nil {
 		return false
 	}
 	if b.eng != nil && b.eng.Phase() != 0 {
@@ -1153,44 +1234,28 @@ func (b *Bot) ForceResize() bool {
 	if n == 0 || b.tgt.SrcW <= 0 || b.tgt.SrcH <= 0 {
 		return false
 	}
+	tier := SideForTokens(n)
+	if tier == b.sizeTier && drawingSide(b.tgt) <= tier {
+		b.log.Printf("force-resize: size already %d px for %d tokens", tier, n)
+		return false
+	}
 	cur := b.scale
 	if cur < minScale {
 		cur = minScale
 	}
-	best := b.scaleForTokensLocked(n)
-	if b.renderedSideAt(cur) == b.renderedSideAt(best) {
-		b.log.Printf("force-resize: size already %d px for %d tokens", b.renderedSideAt(cur), n)
-		return false
-	}
-	offX, offY := b.tgt.OffX, b.tgt.OffY
-	if maxX := b.board.W - int(math.Round(float64(b.tgt.SrcW)*best)); offX > maxX {
-		offX = maxX
-	}
-	if maxY := b.board.H - int(math.Round(float64(b.tgt.SrcH)*best)); offY > maxY {
-		offY = maxY
-	}
-	if offX < 0 {
-		offX = 0
-	}
-	if offY < 0 {
-		offY = 0
-	}
-	tgt, err := b.cfg.Rebuild(best, offX, offY)
+	tgt, best, err := b.buildSizedLocked(n, b.tgt.OffX, b.tgt.OffY)
 	if err != nil {
-		b.log.Printf("force-resize: rebuild scale %.2f at (%d,%d): %v", best, offX, offY, err)
+		b.log.Printf("force-resize: %v", err)
 		return false
 	}
-	if tgt.W != b.board.W || tgt.H != b.board.H {
-		b.log.Printf("force-resize: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
-		return false
-	}
-	b.log.Printf("force-resize: scale %.2f -> %.2f (%d tokens, side %d px)", cur, best, n, b.renderedSideAt(best))
+	b.log.Printf("force-resize: scale %.2f -> %.2f (%d tokens, side %d px)", cur, best, n, tier)
 	b.tgt = tgt
 	if b.eng != nil {
 		b.eng.SetTarget(tgt)
 	}
 	b.board.ResetLive()
 	b.scale = best
+	b.sizeTier = tier
 	b.lastResize = time.Now()
 	b.resizes++
 	b.badStreak, b.moveStreak = 0, 0
@@ -1220,7 +1285,11 @@ func (b *Bot) RefreshTarget() {
 	if x0, y0, _, _, ok := b.tgt.ForegroundBounds(); ok && b.tgt.OffX < 0 {
 		x, y = x0, y0
 	}
-	tgt, err := b.cfg.Rebuild(scale, x, y)
+	maxSide := 0
+	if b.cfg.AutoSize && b.sizeTier > 0 {
+		maxSide = b.sizeTier
+	}
+	tgt, err := b.cfg.Rebuild(scale, x, y, maxSide)
 	if err != nil {
 		b.log.Printf("refresh: rebuild scale %.2f at (%d,%d): %v", scale, x, y, err)
 		return

@@ -309,8 +309,8 @@ func TestMaybeResizeFollowsTokenLadder(t *testing.T) {
 	}
 	var rebuilt float64
 	bot := New(Config{
-		Target: mk(), Scale: 3, MaxScale: 4, PxPerToken: 85,
-		Rebuild: func(scale float64, x, y int) (*Target, error) {
+		Target: mk(), Scale: 3, MaxScale: 4, PxPerToken: 85, AutoSize: true,
+		Rebuild: func(scale float64, x, y, maxFootprint int) (*Target, error) {
 			rebuilt = scale
 			return mk(), nil
 		},
@@ -320,9 +320,10 @@ func TestMaybeResizeFollowsTokenLadder(t *testing.T) {
 	bot.lastToken = time.Now().Add(-time.Hour)
 	bot.nextResize = time.Now().Add(-time.Second)
 	bot.maybeResize()
-	// Four tokens map to the 56 px step, which is 0.56 of the 100 px source.
-	if math.Abs(rebuilt-0.56) > 0.011 {
-		t.Fatalf("resized to %.2f, want 0.56 for four tokens", rebuilt)
+	// Four tokens map to the 56 px step; the badge uses 92% of it, which is
+	// 0.52 of the 100 px source.
+	if math.Abs(rebuilt-0.52) > 0.011 {
+		t.Fatalf("resized to %.2f, want 0.52 for four tokens", rebuilt)
 	}
 }
 
@@ -336,7 +337,7 @@ func TestForceRelocateLeavesCurrentSpot(t *testing.T) {
 	bot := New(Config{
 		Target: tgt, Scale: 1, MaxScale: 4, PxPerToken: 85,
 		MoveStep: 20, MoveMargin: 8,
-		Rebuild: func(scale float64, x, y int) (*Target, error) {
+		Rebuild: func(scale float64, x, y, maxFootprint int) (*Target, error) {
 			rebuilds++
 			gotX, gotY = x, y
 			return tgt, nil
@@ -365,8 +366,8 @@ func TestForceResizeIgnoresThrottleAndBudget(t *testing.T) {
 	tgt.SrcW, tgt.SrcH, tgt.BasePx = 100, 100, 100
 	rebuilt := -1.0
 	bot := New(Config{
-		Target: tgt, Scale: 1, MaxScale: 4, PxPerToken: 85,
-		Rebuild: func(scale float64, x, y int) (*Target, error) {
+		Target: tgt, Scale: 1, MaxScale: 4, PxPerToken: 85, AutoSize: true,
+		Rebuild: func(scale float64, x, y, maxFootprint int) (*Target, error) {
 			rebuilt = scale
 			return tgt, nil
 		},
@@ -379,9 +380,10 @@ func TestForceResizeIgnoresThrottleAndBudget(t *testing.T) {
 	if !bot.ForceResize() {
 		t.Fatal("force resize should rebuild the picture")
 	}
-	// Four tokens map to the 56 px step on the 100 px source.
-	if math.Abs(rebuilt-0.56) > 0.02 {
-		t.Fatalf("rebuilt at scale %.2f, want 0.56", rebuilt)
+	// Four tokens map to the 56 px step on the 100 px source; the badge takes
+	// 92% of the step, which is 0.52.
+	if math.Abs(rebuilt-0.52) > 0.02 {
+		t.Fatalf("rebuilt at scale %.2f, want 0.52", rebuilt)
 	}
 	if math.Abs(bot.scale-rebuilt) > 1e-9 {
 		t.Fatalf("bot scale = %.2f, rebuilt at %.2f", bot.scale, rebuilt)
@@ -400,7 +402,7 @@ func TestRelocateOnlyWhenTerrainCannotContinue(t *testing.T) {
 		bot := New(Config{
 			Target: tgt, Scale: 1, MaxScale: 4, PxPerToken: 85,
 			MoveEvery: time.Millisecond, MoveStep: 20, MoveMargin: 8,
-			Rebuild: func(scale float64, x, y int) (*Target, error) {
+			Rebuild: func(scale float64, x, y, maxFootprint int) (*Target, error) {
 				moves++
 				return tgt, nil
 			},
@@ -453,9 +455,9 @@ func TestInitialPlacementSizesToTerrain(t *testing.T) {
 	}
 	rebuilt := -1.0
 	bot := New(Config{
-		Target: tgt, Scale: 1, MaxScale: 4, PxPerToken: 85,
+		Target: tgt, Scale: 1, MaxScale: 4, PxPerToken: 85, AutoSize: true,
 		MoveEvery: time.Hour, MoveStep: 20, MoveMargin: 8,
-		Rebuild: func(scale float64, x, y int) (*Target, error) {
+		Rebuild: func(scale float64, x, y, maxFootprint int) (*Target, error) {
 			rebuilt = scale
 			return tgt, nil
 		},
@@ -464,9 +466,10 @@ func TestInitialPlacementSizesToTerrain(t *testing.T) {
 	bot.eng = NewEngine(tgt, bot.board, bot.toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
 	bot.board.ApplySnapshot(&Snapshot{W: w, H: h, Version: 1, Colors: colors})
 	bot.maybeRelocate(true)
-	// Four tokens map to the 56 px step, i.e. 0.56 of the 100 px source.
-	if math.Abs(rebuilt-0.56) > 0.011 {
-		t.Fatalf("initial scale = %.2f, want 0.56", rebuilt)
+	// Four tokens map to the 56 px step, i.e. 0.52 of the 100 px source once the
+	// badge keeps room for the caption ring.
+	if math.Abs(rebuilt-0.52) > 0.011 {
+		t.Fatalf("initial scale = %.2f, want 0.52", rebuilt)
 	}
 	if bot.sizePending {
 		t.Fatal("initial placement should settle sizing")
@@ -475,39 +478,48 @@ func TestInitialPlacementSizesToTerrain(t *testing.T) {
 
 func TestMaybeResizeMovesBothWays(t *testing.T) {
 	const w, h = 1000, 600
-	mk := func() *Target {
+	// mkAt draws a square badge whose side follows the requested scale, so the
+	// rebuild mock behaves like a real image target.
+	mkAt := func(scale float64) *Target {
+		side := int(math.Round(100 * scale))
+		if side < 1 {
+			side = 1
+		}
 		tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) {
-			if x < 10 && y < 10 {
+			if x < side && y < side {
 				return RGBA(255, 255, 255), true
 			}
 			return 0, false
 		})
-		// Pretend the source image is 100x100 at scale 1 with 100 pattern cells.
 		tgt.SrcW, tgt.SrcH, tgt.BasePx = 100, 100, 100
 		return tgt
 	}
+	// side is the current size step (the drawing side), -1 when unknown; done
+	// counts the foreground pixels already painted.
 	cases := []struct {
 		name   string
 		start  float64
+		side   int
 		tokens int
-		done   int // foreground pixels already painted
+		done   int
 		want   float64
 		resize bool
 	}{
-		{"grow", 1, 480, 0, 1.2, true},
-		{"shrink", 3, 60, 0, 0.64, true},
-		{"deadband", 1.2, 480, 0, 0, false},
-		{"nearly done", 3, 60, 70, 0, false},
+		{"grow", 1, -1, 480, 0, 1.10, true},
+		{"shrink", 3, 120, 60, 0, 0.59, true},
+		{"deadband", 1.10, 120, 480, 0, 0, false},
+		{"nearly done", 3, 120, 60, 60000, 0, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			tgt := mk()
+			tgt := mkAt(c.start)
 			rebuilt := 0.0
-			rebuild := func(scale float64, x, y int) (*Target, error) {
+			rebuild := func(scale float64, x, y, maxFootprint int) (*Target, error) {
 				rebuilt = scale
-				return mk(), nil
+				return mkAt(scale), nil
 			}
-			bot := New(Config{Target: tgt, Scale: c.start, MaxScale: 4, PxPerToken: 85, Rebuild: rebuild})
+			bot := New(Config{Target: tgt, Scale: c.start, MaxScale: 4, PxPerToken: 85, AutoSize: true, Rebuild: rebuild})
+			bot.sizeTier = c.side
 			bot.toks = make([]*Token, c.tokens)
 			for i := range bot.toks {
 				bot.toks[i] = &Token{}
