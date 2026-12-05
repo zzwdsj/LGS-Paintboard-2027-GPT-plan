@@ -730,8 +730,9 @@ func (b *Bot) onTick(t *Tick) {
 //
 // Relocation is deliberately conservative: the current spot has to be busy or
 // the picture has to be overwritten repeatedly, several consecutive surveys
-// have to agree, the logo must not be mostly complete, and the candidate has to
-// be clearly quieter. Otherwise the bot stays put.
+// have to agree, and the candidate has to be clearly quieter. A mostly complete
+// picture normally stays put, unless the current spot is measurably hot: then
+// the progress would be erased anyway, so moving to a quiet spot is cheaper.
 func (b *Bot) maybeRelocate(initial bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -824,7 +825,7 @@ func (b *Bot) maybeRelocate(initial bool) {
 		hot := curRisk >= hotspotRisk && nextRisk <= curRisk*quietGain
 		b.log.Printf("survey: logo (%d,%d) %dx%d repaint %.3f -> %.3f, overwrite %.2f (%d/%d), done %.0f%%, contested=%v hot=%v",
 			x0, y0, iw, ih, curRisk, nextRisk, overwrite, bad, bad+good, progress*100, contested, hot)
-		if progress >= winningRatio {
+		if progress >= winningRatio && !hot {
 			b.badStreak, b.moveStreak = 0, 0
 			return
 		}

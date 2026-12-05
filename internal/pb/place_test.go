@@ -481,6 +481,46 @@ func TestRelocateOnlyWhenTerrainCannotContinue(t *testing.T) {
 	})
 }
 
+func TestRelocateLeavesHotSpotDespiteProgress(t *testing.T) {
+	const w, h = 200, 200
+	white := RGBA(255, 255, 255)
+	red := RGBA(255, 0, 0)
+	tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) {
+		return white, x < 10 && y < 10
+	})
+	moves := 0
+	bot := New(Config{
+		Target: tgt, Scale: 1, MaxScale: 4, PxPerToken: 85,
+		MoveEvery: time.Millisecond, MoveStep: 20, MoveMargin: 8,
+		Rebuild: func(scale float64, x, y, maxFootprint int) (*Target, error) {
+			moves++
+			return tgt, nil
+		},
+	})
+	bot.toks = []*Token{{}, {}, {}, {}}
+	bot.eng = NewEngine(tgt, bot.board, bot.toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	bot.initialPos = false
+	// The canvas already matches the target, so the picture is "complete" and
+	// would normally stay put.
+	colors := make([]uint32, w*h)
+	for i := range colors {
+		colors[i] = white
+	}
+	bot.board.ApplySnapshot(&Snapshot{W: w, H: h, Version: 1, Colors: colors})
+	// But the current spot keeps being repainted by somebody else.
+	for i := 0; i < 200; i++ {
+		for y := 0; y < 10; y++ {
+			for x := 0; x < 10; x++ {
+				bot.board.bumpHeat(uint32(y*w+x), red)
+			}
+		}
+	}
+	bot.maybeRelocate(false)
+	if moves != 1 {
+		t.Fatalf("moves = %d, want 1 when the completed picture sits on a hotspot", moves)
+	}
+}
+
 func TestInitialPlacementSizesToTerrain(t *testing.T) {
 	const w, h = 200, 200
 	white := RGBA(255, 255, 255)
