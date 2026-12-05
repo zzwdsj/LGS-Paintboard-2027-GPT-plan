@@ -832,10 +832,8 @@ func (b *Bot) maybeRelocate(initial bool) {
 	}
 	scale := b.scale
 	if initial && area > 0 {
-		// Size the first placement to what both the tokens and the terrain
-		// around the chosen spot can sustain.
-		terr := b.terrainAround(p.X, p.Y, iw, ih, occ)
-		if s := b.scaleForCapacityLocked(terr.Capacity(area)); s > 0 {
+		// The first placement uses the fixed size step for the token count.
+		if s := b.scaleForTokensLocked(len(b.toks)); s > 0 {
 			scale = s
 		}
 	}
@@ -908,32 +906,48 @@ func (b *Bot) foregroundProgressLocked() (done, total int) {
 	return done, end
 }
 
-// pickScale returns the scale whose painted foreground best matches the token
-// capacity. The pattern area grows with scale² while the halo ring only grows
-// with scale, so the exact fit solves base·s² + halo·s = capacity. Counting the
-// halo keeps the picture inside the token budget; ignoring it overshoots the
-// budget by the ring's share, so every refresh is slower than configured.
-// Unlike an integer upscale it may fall below 1 when there are not enough
-// tokens for the source image. The caller applies a deadband so a small change
-// never triggers a rebuild.
-func pickScale(baseFg, haloFg, capacity, maxScale float64) float64 {
-	if baseFg <= 0 || capacity <= 0 || maxScale <= 0 {
-		return 1
+// scaleForTokensLocked returns the scale that draws the picture at the fixed
+// size step for the active token count. The longer source side maps onto the
+// step, so the result is one of a few known sizes and never exceeds 200 px.
+// The caller must hold b.mu.
+func (b *Bot) scaleForTokensLocked(n int) float64 {
+	if b.tgt == nil || b.tgt.SrcW <= 0 || b.tgt.SrcH <= 0 {
+		return b.scale
 	}
-	s := math.Sqrt(capacity / baseFg)
-	if haloFg > 0 {
-		s = (-haloFg + math.Sqrt(haloFg*haloFg+4*baseFg*capacity)) / (2 * baseFg)
+	long := b.tgt.SrcW
+	if b.tgt.SrcH > long {
+		long = b.tgt.SrcH
+	}
+	s := float64(SideForTokens(n)) / float64(long)
+	maxFit := float64(b.board.W) / float64(b.tgt.SrcW)
+	if v := float64(b.board.H) / float64(b.tgt.SrcH); v < maxFit {
+		maxFit = v
+	}
+	if s > maxFit {
+		s = maxFit
+	}
+	if s > b.cfg.MaxScale {
+		s = b.cfg.MaxScale
 	}
 	if s < minScale {
 		s = minScale
 	}
-	if s > maxScale {
-		s = maxScale
-	}
 	return math.Round(s*100) / 100
 }
 
-// tokenAreaLocked is the token-only foreground capacity in pixels. It is zero
+// renderedSideAt is the longer drawn side at a scale.
+func (b *Bot) renderedSideAt(scale float64) int {
+	if b.tgt == nil {
+		return 0
+	}
+	long := b.tgt.SrcW
+	if b.tgt.SrcH > long {
+		long = b.tgt.SrcH
+	}
+	return int(math.Round(float64(long) * scale))
+}
+
+// tokenAreaLocked is the raw token capacity in foreground pixels. It is zero
 // when automatic sizing is disabled or no token is active. The caller must hold
 // b.mu.
 func (b *Bot) tokenAreaLocked() float64 {
@@ -948,49 +962,7 @@ func (b *Bot) tokenAreaLocked() float64 {
 	if px <= 0 || n == 0 {
 		return 0
 	}
-	return AffordableArea(float64(n) * float64(px))
-}
-
-// scaleForCapacityLocked returns the scale whose foreground fits capacity,
-// using the current target to estimate the base picture and the halo. The
-// caller must hold b.mu.
-func (b *Bot) scaleForCapacityLocked(capacity float64) float64 {
-	if b.tgt == nil || capacity <= 0 || b.tgt.SrcW <= 0 || b.tgt.SrcH <= 0 {
-		return b.scale
-	}
-	cur := b.scale
-	if cur < minScale {
-		cur = minScale
-	}
-	fgCur := b.tgt.ForegroundCount()
-	if fgCur <= 0 {
-		return b.scale
-	}
-	base := float64(b.tgt.BasePx)
-	if base <= 0 {
-		base = float64(fgCur) / (cur * cur) // fall back for hand-built targets
-	}
-	// The halo contributes fgCur - base·cur² pixels, i.e. halo·cur at this
-	// scale. Estimate the scale-1 halo so pickScale can fit the full budget.
-	halo := (float64(fgCur) - base*cur*cur) / cur
-	if halo < 0 {
-		halo = 0
-	}
-	maxScale := b.cfg.MaxScale
-	if maxScale < cur {
-		maxScale = cur
-	}
-	maxFit := float64(b.board.W) / float64(b.tgt.SrcW)
-	if v := float64(b.board.H) / float64(b.tgt.SrcH); v < maxFit {
-		maxFit = v
-	}
-	if maxFit < minScale {
-		maxFit = minScale
-	}
-	if maxScale > maxFit {
-		maxScale = maxFit
-	}
-	return pickScale(base, halo, capacity, maxScale)
+	return float64(n * px)
 }
 
 // maybeResize re-sizes the picture when the token count no longer matches it.
@@ -1022,22 +994,11 @@ func (b *Bot) maybeResize() {
 	if n == 0 || b.tgt.SrcW <= 0 || b.tgt.SrcH <= 0 {
 		return
 	}
-	// Capacity depends on the server regime: one token holds many more pixels
-	// when a brush step costs a tenth of a second than on the official server.
-	pxPerToken := b.cfg.PxPerToken
-	if b.rules != nil {
-		pxPerToken = b.rules.PixelsPerToken(pxPerToken)
-	}
-	if pxPerToken <= 0 {
-		return
-	}
 	settle := tokenSettle
-	minRatio := float64(resizeMinRatio)
 	if b.strict {
 		// Official rules: a rebuild throws away a tenth of the achievable
-		// progress per hour, so wait longer and demand a bigger change.
+		// progress per hour, so wait longer before changing size.
 		settle *= 2
-		minRatio = 2.0
 	}
 	if !pending && time.Since(b.lastToken) < settle {
 		return
@@ -1056,29 +1017,11 @@ func (b *Bot) maybeResize() {
 	if fgCur <= 0 {
 		return
 	}
-	// Bigger pictures cover more of the public board, so more players compete
-	// for them; the encroachment-aware area is solved in closed form.
-	capacity := b.tokenAreaLocked()
-	if capacity <= 0 {
+	// Size follows the token count through a short ladder of fixed steps rather
+	// than a continuous fit, so the picture only takes a few known sizes.
+	best := b.scaleForTokensLocked(n)
+	if b.renderedSideAt(cur) == b.renderedSideAt(best) {
 		return
-	}
-	// The terrain around the current spot also bounds the picture: occupied or
-	// churning surroundings can only sustain a fraction of the token capacity.
-	if x0, y0, x1, y1, ok := b.tgt.ForegroundBounds(); ok {
-		occ := b.board.OccupancyOutside(x0, y0, x1-x0, y1-y0)
-		wx0, wy0, wx1, wy1 := terrainWindow(x0, y0, x1-x0, y1-y0, b.board.W, b.board.H)
-		terr := b.board.TerrainAt(wx0, wy0, wx1-wx0, wy1-wy0, occ)
-		if v := terr.Capacity(capacity); v < capacity {
-			capacity = v
-		}
-	}
-	best := b.scaleForCapacityLocked(capacity)
-	if math.Abs(best-cur) < 0.005 {
-		return
-	}
-	ratio := (best * best) / (cur * cur)
-	if ratio < minRatio && ratio > 1/minRatio {
-		return // change too small to be worth a rebuild
 	}
 	done, total := b.foregroundProgressLocked()
 	if total > 0 {
@@ -1112,7 +1055,7 @@ func (b *Bot) maybeResize() {
 		b.log.Printf("resize: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
 		return
 	}
-	b.log.Printf("resize: scale %.2f -> %.2f (%d tokens, %d px/token, fg %d -> %d px)", cur, best, n, pxPerToken, fgCur, tgt.ForegroundCount())
+	b.log.Printf("resize: scale %.2f -> %.2f (%d tokens, side %d px, fg %d -> %d px)", cur, best, n, b.renderedSideAt(best), fgCur, tgt.ForegroundCount())
 	b.tgt = tgt
 	b.eng.SetTarget(tgt)
 	b.board.ResetLive()
@@ -1165,7 +1108,7 @@ func (b *Bot) ForceRelocate() bool {
 		b.log.Printf("force-relocate: logo already at the best spot (%d,%d)", x0, y0)
 		return false
 	}
-	scale := b.scale
+	scale := b.scaleForTokensLocked(len(b.toks))
 	tgt, err := b.cfg.Rebuild(scale, p.X, p.Y)
 	if err != nil {
 		b.log.Printf("force-relocate: rebuild at (%d,%d) scale %.2f: %v", p.X, p.Y, scale, err)
@@ -1210,25 +1153,13 @@ func (b *Bot) ForceResize() bool {
 	if n == 0 || b.tgt.SrcW <= 0 || b.tgt.SrcH <= 0 {
 		return false
 	}
-	capacity := b.tokenAreaLocked()
-	if capacity <= 0 {
-		return false
-	}
-	if x0, y0, x1, y1, ok := b.tgt.ForegroundBounds(); ok {
-		occ := b.board.OccupancyOutside(x0, y0, x1-x0, y1-y0)
-		wx0, wy0, wx1, wy1 := terrainWindow(x0, y0, x1-x0, y1-y0, b.board.W, b.board.H)
-		terr := b.board.TerrainAt(wx0, wy0, wx1-wx0, wy1-wy0, occ)
-		if v := terr.Capacity(capacity); v < capacity {
-			capacity = v
-		}
-	}
 	cur := b.scale
 	if cur < minScale {
 		cur = minScale
 	}
-	best := b.scaleForCapacityLocked(capacity)
-	if math.Abs(best-cur) < 0.005 {
-		b.log.Printf("force-resize: scale %.2f already matches %d tokens", cur, n)
+	best := b.scaleForTokensLocked(n)
+	if b.renderedSideAt(cur) == b.renderedSideAt(best) {
+		b.log.Printf("force-resize: size already %d px for %d tokens", b.renderedSideAt(cur), n)
 		return false
 	}
 	offX, offY := b.tgt.OffX, b.tgt.OffY
@@ -1253,7 +1184,7 @@ func (b *Bot) ForceResize() bool {
 		b.log.Printf("force-resize: rebuilt target is %dx%d, want %dx%d", tgt.W, tgt.H, b.board.W, b.board.H)
 		return false
 	}
-	b.log.Printf("force-resize: scale %.2f -> %.2f (%d tokens, capacity %.0f px)", cur, best, n, capacity)
+	b.log.Printf("force-resize: scale %.2f -> %.2f (%d tokens, side %d px)", cur, best, n, b.renderedSideAt(best))
 	b.tgt = tgt
 	if b.eng != nil {
 		b.eng.SetTarget(tgt)

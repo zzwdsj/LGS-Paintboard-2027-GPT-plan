@@ -206,60 +206,25 @@ func TestRulesRegimeAndCapacity(t *testing.T) {
 	}
 }
 
-func TestPickScaleMatchesTokenCount(t *testing.T) {
-	const (
-		base = 9002 // logo pixels at scale 1, without the halo
-		halo = 1530 // halo pixels at scale 1 (10532 total)
-	)
+func TestSideForTokensSteps(t *testing.T) {
 	cases := []struct {
 		tokens int
-		want   float64
+		want   int
 	}{
-		{1, 0.1},   // clamped to the minimum scale
-		{5, 0.15},  // fewer tokens than source pixels: shrink below 1
-		{50, 0.61}, // far too few tokens for the full-size logo
-		{106, 0.92},
-		{300, 1.6},
-		{1200, 3.28},
-		{2500, 4}, // capped by maxScale
+		{0, 56},
+		{59, 56},
+		{60, 64},
+		{239, 80},
+		{5336, 200},
+		{99999, 200},
 	}
 	for _, c := range cases {
-		got := pickScale(base, halo, float64(c.tokens*85), 4)
-		if math.Abs(got-c.want) > 0.011 {
-			t.Errorf("%d tokens: scale = %.2f, want %.2f", c.tokens, got, c.want)
+		if got := SideForTokens(c.tokens); got != c.want {
+			t.Errorf("%d tokens: side = %d, want %d", c.tokens, got, c.want)
 		}
 	}
-	// The halo grows linearly, so counting it must size the picture below the
-	// pure area estimate at the same capacity.
-	if got, plain := pickScale(base, halo, 4250, 4), math.Sqrt(4250.0/base); got >= plain {
-		t.Fatalf("halo-aware scale %.2f is not below the area-only %.2f", got, plain)
-	}
-}
-
-func TestAffordableAreaPenalizesLargePictures(t *testing.T) {
-	check := func(budget, want float64) {
-		t.Helper()
-		got := AffordableArea(budget)
-		if math.Abs(got-want) > 1 {
-			t.Fatalf("AffordableArea(%.0f) = %.0f, want %.0f", budget, got, want)
-		}
-		if fits := got * (1 + got/encroachAreaPx); math.Abs(fits-budget) > budget*1e-9 {
-			t.Fatalf("affordable area %.0f covers %.0f px, want budget %.0f", got, fits, budget)
-		}
-	}
-	// Small pictures barely notice the competition; at the reference area the
-	// cost has already grown by 1.6x; a large pool is compressed to a third.
-	check(1000, 916)
-	check(encroachAreaPx, 6180)
-	check(90000, 25414)
-
-	// 1112 tokens would fill 94k foreground pixels at the raw rate, but the
-	// contention-aware size stays around 1.6x instead of 3.1x.
-	if s := pickScale(9002, 1530, AffordableArea(1112*85), 4); s < 1.3 || s > 2 {
-		t.Fatalf("scale for 1112 tokens = %.2f, want a sub-linear size", s)
-	}
-	if got := AffordableArea(0); got != 0 {
-		t.Fatalf("AffordableArea(0) = %f, want 0", got)
+	if top := sizeSteps[len(sizeSteps)-1]; top.Side != 200 {
+		t.Fatalf("largest size tier is %d px, want 200", top.Side)
 	}
 }
 
@@ -333,7 +298,7 @@ func TestBuildKeyWeightsPrefersEdges(t *testing.T) {
 	}
 }
 
-func TestMaybeResizeRespectsCrowdedTerrain(t *testing.T) {
+func TestMaybeResizeFollowsTokenLadder(t *testing.T) {
 	const w, h = 1000, 600
 	mk := func() *Target {
 		tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) {
@@ -351,20 +316,13 @@ func TestMaybeResizeRespectsCrowdedTerrain(t *testing.T) {
 		},
 	})
 	bot.toks = []*Token{{}, {}, {}, {}}
-	red := RGBA(255, 0, 0)
-	for y := 0; y < 40; y++ {
-		for x := 0; x < 40; x++ {
-			bot.board.applyObs(uint32(y*w+x), red, 1)
-		}
-	}
 	bot.eng = NewEngine(bot.tgt, bot.board, bot.toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
 	bot.lastToken = time.Now().Add(-time.Hour)
 	bot.nextResize = time.Now().Add(-time.Second)
 	bot.maybeResize()
-	// Four tokens fit 329 px, but the occupied surroundings only sustain a
-	// quarter of that, so the picture shrinks to sqrt(329/4/100) ≈ 0.91.
-	if math.Abs(rebuilt-0.91) > 0.011 {
-		t.Fatalf("resized to %.2f, want 0.91 on crowded terrain", rebuilt)
+	// Four tokens map to the 56 px step, which is 0.56 of the 100 px source.
+	if math.Abs(rebuilt-0.56) > 0.011 {
+		t.Fatalf("resized to %.2f, want 0.56 for four tokens", rebuilt)
 	}
 }
 
@@ -421,10 +379,9 @@ func TestForceResizeIgnoresThrottleAndBudget(t *testing.T) {
 	if !bot.ForceResize() {
 		t.Fatal("force resize should rebuild the picture")
 	}
-	// Four tokens sustain 329 px on quiet terrain, so the 100 px base picture
-	// grows to sqrt(3.29) ≈ 1.81.
-	if math.Abs(rebuilt-1.81) > 0.02 {
-		t.Fatalf("rebuilt at scale %.2f, want 1.81", rebuilt)
+	// Four tokens map to the 56 px step on the 100 px source.
+	if math.Abs(rebuilt-0.56) > 0.02 {
+		t.Fatalf("rebuilt at scale %.2f, want 0.56", rebuilt)
 	}
 	if math.Abs(bot.scale-rebuilt) > 1e-9 {
 		t.Fatalf("bot scale = %.2f, rebuilt at %.2f", bot.scale, rebuilt)
@@ -507,10 +464,9 @@ func TestInitialPlacementSizesToTerrain(t *testing.T) {
 	bot.eng = NewEngine(tgt, bot.board, bot.toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
 	bot.board.ApplySnapshot(&Snapshot{W: w, H: h, Version: 1, Colors: colors})
 	bot.maybeRelocate(true)
-	// Four tokens sustain 329 px; the chosen free spot can hold all of it, so
-	// the initial picture grows from 100 px to sqrt(3.29) ≈ 1.81.
-	if math.Abs(rebuilt-1.81) > 0.011 {
-		t.Fatalf("initial scale = %.2f, want 1.81", rebuilt)
+	// Four tokens map to the 56 px step, i.e. 0.56 of the 100 px source.
+	if math.Abs(rebuilt-0.56) > 0.011 {
+		t.Fatalf("initial scale = %.2f, want 0.56", rebuilt)
 	}
 	if bot.sizePending {
 		t.Fatal("initial placement should settle sizing")
@@ -533,14 +489,15 @@ func TestMaybeResizeMovesBothWays(t *testing.T) {
 	cases := []struct {
 		name   string
 		start  float64
+		tokens int
 		done   int // foreground pixels already painted
 		want   float64
 		resize bool
 	}{
-		{"grow", 1, 0, 1.81, true},
-		{"shrink", 3, 0, 1.81, true},
-		{"deadband", 1.8, 0, 0, false},
-		{"nearly done", 3, 70, 0, false},
+		{"grow", 1, 480, 0, 1.2, true},
+		{"shrink", 3, 60, 0, 0.64, true},
+		{"deadband", 1.2, 480, 0, 0, false},
+		{"nearly done", 3, 60, 70, 0, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -551,7 +508,10 @@ func TestMaybeResizeMovesBothWays(t *testing.T) {
 				return mk(), nil
 			}
 			bot := New(Config{Target: tgt, Scale: c.start, MaxScale: 4, PxPerToken: 85, Rebuild: rebuild})
-			bot.toks = []*Token{{}, {}, {}, {}}
+			bot.toks = make([]*Token, c.tokens)
+			for i := range bot.toks {
+				bot.toks[i] = &Token{}
+			}
 			for pos := 0; pos < c.done; pos++ {
 				bot.board.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
 			}
