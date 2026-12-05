@@ -163,6 +163,7 @@ type Engine struct {
 	workLine  []int8
 	workAdj   [][]int
 	workFast  []bool // work region is being reverted faster than it can be painted
+	workLost  []int  // work region pixels we painted that are wrong again
 
 	// paintAt is the local time of our last accepted paint per foreground
 	// position. When the pixel is seen wrong again, the elapsed time is the
@@ -212,7 +213,7 @@ func (e *Engine) buildRegions() {
 	e.lineOf = nil
 	e.linePos = [6][]int32{}
 	e.workStart, e.workN, e.workPos, e.posWork = nil, nil, nil, nil
-	e.workLine, e.workAdj, e.workFast = nil, nil, nil
+	e.workLine, e.workAdj, e.workFast, e.workLost = nil, nil, nil, nil
 	e.regRev, e.regRevN, e.regRevAt, e.regFast = nil, nil, nil, nil
 	fgN := e.T.ForegroundCount()
 	if fgN == 0 {
@@ -593,9 +594,14 @@ func (e *Engine) updateContest(now int64) {
 }
 
 // refreshWorkFast marks the work regions that contain at least one fast tile.
+// workLost counts the pixels we painted there that are wrong again, so aid only
+// follows an actual loss instead of a whole tile that merely overlaps a fight.
 func (e *Engine) refreshWorkFast() {
 	for r := range e.workFast {
 		e.workFast[r] = false
+	}
+	for r := range e.workLost {
+		e.workLost[r] = 0
 	}
 	if len(e.posWork) == 0 {
 		return
@@ -611,15 +617,18 @@ func (e *Engine) refreshWorkFast() {
 		}
 		if e.regFast[int(e.posReg[pos])] {
 			e.workFast[r] = true
+			if e.attempted[pos] && e.needsPixel(pos) {
+				e.workLost[r]++
+			}
 		}
 	}
 }
 
-// rebuildAid pulls help into contested regions from their neighbours, and from
-// the neighbours' neighbours when the first ring has nobody free: a region that
-// is being fought over drags a token in from the surrounding areas, cascading
-// outward. Donors are only taken from regions that are currently clean and
-// quiet, so a fight never uncovers another problem area.
+// rebuildAid pulls help into contested regions from their neighbours and keeps
+// refilling the areas those helpers came from, so a fight drags in a chain: a
+// neighbour covers the hotspot, the neighbour's neighbour covers the area the
+// neighbour left, and so on outward. Donors are only taken from regions that
+// are currently clean and quiet, so a fight never uncovers another problem area.
 func (e *Engine) rebuildAid() {
 	n := len(e.workN)
 	for _, tk := range e.Tokens {
@@ -644,47 +653,88 @@ func (e *Engine) rebuildAid() {
 	if budget < 1 {
 		budget = 1
 	}
+	// Only regions that actually lost pixels we painted are helped, and the
+	// worst fight is served first: workFast alone also marks the neighbouring
+	// regions that merely share a tile with the reverted pixels, so using it to
+	// spend the budget would starve the real hotspot.
+	var contested []int
+	for c := 0; c < n; c++ {
+		if e.workFast[c] && e.workLost[c] > 0 {
+			contested = append(contested, c)
+		}
+	}
+	sort.SliceStable(contested, func(i, j int) bool {
+		a, b := contested[i], contested[j]
+		if e.workLost[a] != e.workLost[b] {
+			return e.workLost[a] > e.workLost[b]
+		}
+		return a < b
+	})
+	// ask is one region that needs a helper. A contested region asks for a
+	// couple of attackers and spends the aid budget; an area whose owner was
+	// pulled away asks for one replacement, which is bookkeeping rather than
+	// reinforcement and therefore does not spend that budget. This keeps one
+	// hotspot from starving the next: every fight gets its pair first, and the
+	// backfill chains only fill the holes the pairs leave behind.
+	type ask struct {
+		region int
+		depth  int
+		want   int
+		root   bool
+	}
 	used := make([]bool, len(e.Tokens))
-	for c := 0; c < n && budget > 0; c++ {
-		if !e.workFast[c] {
-			continue
+	for _, c := range contested {
+		if budget <= 0 {
+			break
 		}
-		// A contested region is fought over by more than its owner: pull in up
-		// to aidPerRegion tokens from the surrounding regions. The donors keep
-		// their own regions, so no backfill is needed elsewhere.
-		want := aidPerRegion
-		if want > budget {
-			want = budget
-		}
-		got := 0
-		visited := make([]bool, n)
-		visited[c] = true
-		frontier := []int{c}
-		for depth := 0; depth < aidMaxDepth && got < want && len(frontier) > 0; depth++ {
-			var next []int
-			for _, v := range frontier {
-				for _, u := range e.workAdj[v] {
-					if visited[u] {
-						continue
-					}
-					visited[u] = true
-					ti := tokOf[u]
-					if ti >= 0 && !used[ti] && !e.workFast[u] && !e.regionNeedsWork(u) {
-						e.Tokens[ti].AidRegion = c
-						used[ti] = true
-						budget--
-						got++
-						if got >= want || budget <= 0 {
-							break
-						}
-					}
-					next = append(next, u)
-				}
-				if got >= want || budget <= 0 {
-					break
-				}
+		queue := []ask{{region: c, want: aidPerRegion, root: true}}
+		for len(queue) > 0 {
+			a := queue[0]
+			queue = queue[1:]
+			if a.depth >= aidMaxDepth {
+				continue
 			}
-			frontier = next
+			// Search outward ring by ring until this region has its helpers: the
+			// first ring may be busy, so the chain reaches a few areas farther out.
+			seen := make([]bool, n)
+			seen[a.region] = true
+			frontier := []int{a.region}
+			got := 0
+			maxRing := aidMaxDepth - a.depth
+			for ring := 0; ring < maxRing && got < a.want && len(frontier) > 0; ring++ {
+				var next []int
+				for _, v := range frontier {
+					for _, u := range e.workAdj[v] {
+						if seen[u] {
+							continue
+						}
+						seen[u] = true
+						ti := tokOf[u]
+						if ti >= 0 && !used[ti] && !e.workFast[u] && !e.regionNeedsWork(u) {
+							if a.root {
+								if budget <= 0 {
+									break
+								}
+								budget--
+							}
+							e.Tokens[ti].AidRegion = a.region
+							used[ti] = true
+							got++
+							// The area this token left is now short-handed, so it asks
+							// for a replacement of its own one level deeper.
+							queue = append(queue, ask{region: u, depth: a.depth + 1, want: 1})
+							if got >= a.want {
+								break
+							}
+						}
+						next = append(next, u)
+					}
+					if got >= a.want {
+						break
+					}
+				}
+				frontier = next
+			}
 		}
 	}
 }
@@ -931,7 +981,7 @@ func (e *Engine) scoutCrewSize(n int) int {
 // order, so a token stays on a single stroke and in a small area.
 func (e *Engine) layoutWork(conv int) {
 	e.workStart, e.workN, e.workPos, e.posWork = nil, nil, nil, nil
-	e.workLine, e.workAdj, e.workFast = nil, nil, nil
+	e.workLine, e.workAdj, e.workFast, e.workLost = nil, nil, nil, nil
 	fgN := e.T.ForegroundCount()
 	if conv <= 0 || fgN == 0 {
 		return
@@ -1007,6 +1057,7 @@ func (e *Engine) layoutWork(conv int) {
 			e.workPos = append(e.workPos, all[s:end]...)
 		}
 		e.workFast = make([]bool, len(e.workN))
+		e.workLost = make([]int, len(e.workN))
 		e.buildWorkAdjacency(fgN)
 		return
 	}
@@ -1032,6 +1083,7 @@ func (e *Engine) layoutWork(conv int) {
 		}
 	}
 	e.workFast = make([]bool, len(e.workN))
+	e.workLost = make([]int, len(e.workN))
 	e.buildWorkAdjacency(fgN)
 }
 

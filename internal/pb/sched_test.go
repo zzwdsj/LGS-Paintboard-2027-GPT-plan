@@ -1,8 +1,11 @@
 package pb
 
 import (
+	"image"
+	_ "image/png"
 	"io"
 	"log"
+	"os"
 	"testing"
 	"time"
 )
@@ -771,5 +774,212 @@ func TestScoutSurveysContestedRegionFirst(t *testing.T) {
 	}
 	if int(e.posWork[pos]) != hot {
 		t.Fatalf("scout picked region %d, want the contested region %d", e.posWork[pos], hot)
+	}
+}
+
+// TestRealLogoSixLinesStayBalanced checks the six-line split against the actual
+// mark used in production. k-means must carve the real strokes into six
+// non-empty parts of nearly equal size; otherwise one stroke would get a
+// different token share than another and the partition would not be even.
+func TestRealLogoSixLinesStayBalanced(t *testing.T) {
+	f, err := os.Open("../../assets/logo-white.png")
+	if err != nil {
+		t.Skipf("logo asset not available: %v", err)
+	}
+	defer f.Close()
+	src, _, err := image.Decode(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 96
+	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
+	mask := make([]bool, n*n)
+	for y := 0; y < n; y++ {
+		for x := 0; x < n; x++ {
+			_, _, _, a := src.At(x*sw/n, y*sh/n).RGBA()
+			mask[y*n+x] = a > 0x8000
+		}
+	}
+	tgt := BuildLayeredTarget(n, n,
+		func(x, y int) (uint32, bool) { return RGBA(255, 255, 255), mask[y*n+x] },
+		func(x, y int) (uint32, bool) { return RGBA(0, 0, 0), !mask[y*n+x] },
+	)
+	var toks []*Token
+	for i := 0; i < 128; i++ {
+		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, NewBoard(n, n), toks, &Rules{W: n, H: n, C0Us: 10_000_000, KUs: 1_000_000})
+
+	total, minC, maxC := 0, 1<<30, 0
+	sizes := make([]int, 6)
+	for l := 0; l < 6; l++ {
+		c := len(e.linePos[l])
+		sizes[l] = c
+		if c == 0 {
+			t.Fatalf("line %d of the real logo is empty", l)
+		}
+		total += c
+		if c < minC {
+			minC = c
+		}
+		if c > maxC {
+			maxC = c
+		}
+	}
+	if total != tgt.PhaseEnd {
+		t.Fatalf("lines cover %d px, foreground has %d", total, tgt.PhaseEnd)
+	}
+	if float64(maxC) > 1.3*float64(minC) {
+		t.Fatalf("real-logo line sizes %d..%d are not balanced", minC, maxC)
+	}
+	perLine := make([]int, 6)
+	for r := range e.workN {
+		if l := int(e.workLine[r]); l >= 0 {
+			perLine[l]++
+		}
+	}
+	lo, hi := 1<<30, 0
+	for l, c := range perLine {
+		if c == 0 {
+			t.Fatalf("line %d got no work region", l)
+		}
+		if c < lo {
+			lo = c
+		}
+		if c > hi {
+			hi = c
+		}
+	}
+	if hi-lo > 1 {
+		t.Fatalf("work regions per line range %d..%d, want an even split", lo, hi)
+	}
+	t.Logf("real logo: line pixels %v, regions %v", sizes, perLine)
+}
+
+// TestLatencyDrivesContestedRegion exercises the whole contest path with the
+// real clock: pixels we painted five seconds ago are wrong again, so the tile
+// must be flagged by their *latency* (not by how many changes happened) and a
+// neighbouring token must be pulled into the region.
+func TestLatencyDrivesContestedRegion(t *testing.T) {
+	const w, h = 30, 30
+	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
+	inFG := func(x, y int) bool { return x >= 4 && x < 26 && y >= 4 && y < 26 }
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, inFG(x, y) },
+		func(x, y int) (uint32, bool) { return bgCol, !inFG(x, y) },
+	)
+	b := NewBoard(w, h)
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
+	}
+	var toks []*Token
+	for i := 0; i < 16; i++ {
+		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	const hot = 5
+	if n := e.workN[hot]; n < 8 {
+		t.Fatalf("hot region has %d px, need at least 8", n)
+	}
+	// Eight pixels we accepted five seconds ago are already taken back. Eight
+	// spread over a compact region always put at least two in one tile.
+	painted := time.Now().Add(-5 * time.Second).UnixNano()
+	for k := 0; k < 8; k++ {
+		p := e.workPos[e.workStart[hot]+k]
+		b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 200)
+		e.attempted[p] = true
+		e.paintAt[p] = painted
+	}
+	e.refreshDamage()
+	if !e.workFast[hot] {
+		t.Fatalf("region %d was not flagged contested after a 5 s revert", hot)
+	}
+	donors := 0
+	for _, tk := range toks {
+		if tk.AidRegion == hot {
+			donors++
+		}
+	}
+	if donors != aidPerRegion {
+		t.Fatalf("got %d donors for the contested region, want %d", donors, aidPerRegion)
+	}
+}
+
+// TestContestedHotspotCascadesToNeighbourRegions checks the chain reaction from
+// the goal: when the areas right around a hotspot are all busy, help is pulled
+// from farther out, and the areas those helpers leave get replacements of their
+// own, ring by ring.
+func TestContestedHotspotCascadesToNeighbourRegions(t *testing.T) {
+	const w, h = 30, 30
+	fgCol, bgCol := RGBA(1, 2, 3), RGBA(4, 5, 6)
+	inFG := func(x, y int) bool { return x >= 4 && x < 26 && y >= 4 && y < 26 }
+	tgt := BuildLayeredTarget(w, h,
+		func(x, y int) (uint32, bool) { return fgCol, inFG(x, y) },
+		func(x, y int) (uint32, bool) { return bgCol, !inFG(x, y) },
+	)
+	b := NewBoard(w, h)
+	for pos := 0; pos < tgt.PhaseEnd; pos++ {
+		b.applyObs(tgt.Idx[pos], tgt.Colors[pos], 100)
+	}
+	var toks []*Token
+	for i := 0; i < 16; i++ {
+		toks = append(toks, &Token{Slot: uint16(i), Bound: true})
+	}
+	e := NewEngine(tgt, b, toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	const hot = 5
+	if len(e.workAdj[hot]) == 0 {
+		t.Fatalf("region %d has no neighbours", hot)
+	}
+	// Pixels we painted five seconds ago are wrong again: the hotspot is real.
+	painted := time.Now().Add(-5 * time.Second).UnixNano()
+	for k := 0; k < 8; k++ {
+		p := e.workPos[e.workStart[hot]+k]
+		b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 200)
+		e.attempted[p] = true
+		e.paintAt[p] = painted
+	}
+	// Every direct neighbour still has work of its own, so nobody in the first
+	// ring is free and the chain has to reach farther out.
+	for _, u := range e.workAdj[hot] {
+		p := e.workPos[e.workStart[u]]
+		b.applyObs(tgt.Idx[p], RGBA(9, 9, 9), 300)
+	}
+	e.refreshDamage()
+	if !e.workFast[hot] || e.workLost[hot] == 0 {
+		t.Fatalf("hotspot not measured: fast=%v lost=%d", e.workFast[hot], e.workLost[hot])
+	}
+	donors := 0
+	var donorRegions []int
+	for _, tk := range toks {
+		if tk.AidRegion == hot {
+			donors++
+			donorRegions = append(donorRegions, tk.Region)
+		}
+	}
+	if donors != aidPerRegion {
+		t.Fatalf("got %d donors for the hotspot, want %d", donors, aidPerRegion)
+	}
+	for _, r := range donorRegions {
+		direct := false
+		for _, u := range e.workAdj[hot] {
+			if u == r {
+				direct = true
+			}
+		}
+		if direct {
+			t.Fatalf("donor came from busy neighbour %d", r)
+		}
+	}
+	// The regions those donors left must have replacements of their own.
+	refilled := false
+	for _, tk := range toks {
+		for _, r := range donorRegions {
+			if tk.AidRegion == r {
+				refilled = true
+			}
+		}
+	}
+	if !refilled {
+		t.Fatalf("no token was pulled into the donor regions %v; the chain stopped at the hotspot", donorRegions)
 	}
 }
