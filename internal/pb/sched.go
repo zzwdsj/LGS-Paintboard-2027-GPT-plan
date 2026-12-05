@@ -180,7 +180,12 @@ const (
 	engineRevertHalfLife = 3 * time.Minute
 	revertWindow         = 30 * time.Second
 	revertMinN           = 2
-	aidMaxDepth          = 3
+	// aidMaxDepth bounds how far the search for a free neighbour token goes,
+	// so a region surrounded by busy ones still finds help a few rings out.
+	aidMaxDepth = 3
+	// aidPerRegion is how many neighbours join one contested region. The
+	// inverted owner keeps painting it as well.
+	aidPerRegion = 2
 )
 
 // NewEngine assigns equal chunks to the tokens.
@@ -395,6 +400,57 @@ func (e *Engine) partitionLines(fgN, x0, y0, x1, y1 int) {
 		e.lineOf[p.pos] = assign[i]
 		e.linePos[assign[i]] = append(e.linePos[assign[i]], int32(p.pos))
 	}
+	// Order every line along its own Hilbert curve. The target is stored in one
+	// global Hilbert order, so a line's subsequence re-enters the same petal
+	// several times; slicing that directly would scatter a region over the whole
+	// figure and make neighbouring regions meaningless. A local curve keeps
+	// every equal-count slice a compact area.
+	for l := 0; l < 6; l++ {
+		e.sortLineHilbert(l)
+	}
+}
+
+// sortLineHilbert orders one line's pixels along a Hilbert curve over the
+// line's own bounding box, so consecutive entries are spatially close.
+func (e *Engine) sortLineHilbert(l int) {
+	ps := e.linePos[l]
+	if len(ps) < 2 {
+		return
+	}
+	minX, minY := math.MaxInt32, math.MaxInt32
+	maxX, maxY := 0, 0
+	for _, p := range ps {
+		idx := e.T.Idx[p]
+		x, y := int(idx)%e.T.W, int(idx)/e.T.W
+		if x < minX {
+			minX = x
+		}
+		if x > maxX {
+			maxX = x
+		}
+		if y < minY {
+			minY = y
+		}
+		if y > maxY {
+			maxY = y
+		}
+	}
+	pow := 0
+	for 1<<pow < maxInt(maxX-minX+1, maxY-minY+1) {
+		pow++
+	}
+	key := make(map[int32]uint32, len(ps))
+	for _, p := range ps {
+		idx := e.T.Idx[p]
+		x, y := int(idx)%e.T.W-minX, int(idx)/e.T.W-minY
+		key[p] = hilbertXY(uint32(x), uint32(y), pow)
+	}
+	sort.SliceStable(ps, func(a, b int) bool {
+		if key[ps[a]] != key[ps[b]] {
+			return key[ps[a]] < key[ps[b]]
+		}
+		return ps[a] < ps[b]
+	})
 }
 
 // isStrokeEdge reports whether a foreground pixel sits on the silhouette or on a
@@ -593,11 +649,18 @@ func (e *Engine) rebuildAid() {
 		if !e.workFast[c] {
 			continue
 		}
-		donor := -1
+		// A contested region is fought over by more than its owner: pull in up
+		// to aidPerRegion tokens from the surrounding regions. The donors keep
+		// their own regions, so no backfill is needed elsewhere.
+		want := aidPerRegion
+		if want > budget {
+			want = budget
+		}
+		got := 0
 		visited := make([]bool, n)
 		visited[c] = true
 		frontier := []int{c}
-		for depth := 0; depth < aidMaxDepth && donor < 0 && len(frontier) > 0; depth++ {
+		for depth := 0; depth < aidMaxDepth && got < want && len(frontier) > 0; depth++ {
 			var next []int
 			for _, v := range frontier {
 				for _, u := range e.workAdj[v] {
@@ -607,21 +670,21 @@ func (e *Engine) rebuildAid() {
 					visited[u] = true
 					ti := tokOf[u]
 					if ti >= 0 && !used[ti] && !e.workFast[u] && !e.regionNeedsWork(u) {
-						donor = ti
-						break
+						e.Tokens[ti].AidRegion = c
+						used[ti] = true
+						budget--
+						got++
+						if got >= want || budget <= 0 {
+							break
+						}
 					}
 					next = append(next, u)
 				}
-				if donor >= 0 {
+				if got >= want || budget <= 0 {
 					break
 				}
 			}
 			frontier = next
-		}
-		if donor >= 0 {
-			e.Tokens[donor].AidRegion = c
-			used[donor] = true
-			budget--
 		}
 	}
 }

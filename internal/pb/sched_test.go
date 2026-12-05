@@ -703,15 +703,15 @@ func TestFastRevertPullsNeighbourHelp(t *testing.T) {
 			owner = i
 		}
 	}
-	donor := -1
+	donors := 0
 	for i, tk := range toks {
 		if i != owner && tk.Region >= 0 && tk.AidRegion == 0 {
-			donor = i
-			break
+			donors++
 		}
 	}
-	if donor < 0 {
-		t.Fatal("no neighbouring token was pulled into the contested region")
+	// "pull a few neighbouring regions in": more than the owner fights back.
+	if donors < 2 {
+		t.Fatalf("only %d neighbouring tokens were pulled into the contested region, want >= 2", donors)
 	}
 }
 
