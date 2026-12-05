@@ -120,6 +120,30 @@ func (s *Store) DeleteKey(key string) bool {
 	return false
 }
 
+// DeleteInvalidKeys removes every access key marked invalid. Tokens that were
+// already obtained from those keys are kept, so the picture keeps being painted
+// until the user submits a replacement key.
+func (s *Store) DeleteInvalidKeys() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keep := s.keys[:0]
+	removed := 0
+	for _, k := range s.keys {
+		if k.Invalid {
+			delete(s.keySeen, k.Key)
+			removed++
+			continue
+		}
+		keep = append(keep, k)
+	}
+	if removed == 0 {
+		return 0
+	}
+	s.keys = keep
+	s.persistKeysLocked()
+	return removed
+}
+
 // KeyDetails returns the stored access keys including their full value. Only the
 // admin API may expose this.
 type KeyDetail struct {
@@ -128,6 +152,7 @@ type KeyDetail struct {
 	Added   int64  `json:"added"`
 	Token   string `json:"token,omitempty"`
 	Claimed int64  `json:"claimed,omitempty"`
+	Invalid bool   `json:"invalid,omitempty"`
 }
 
 // KeyDetails lists every stored access key with its full value.
@@ -136,7 +161,7 @@ func (s *Store) KeyDetails() []KeyDetail {
 	defer s.mu.Unlock()
 	out := make([]KeyDetail, 0, len(s.keys))
 	for _, k := range s.keys {
-		out = append(out, KeyDetail{Key: k.Key, UID: k.UID, Added: k.Added, Token: k.Token, Claimed: k.Claimed})
+		out = append(out, KeyDetail{Key: k.Key, UID: k.UID, Added: k.Added, Token: k.Token, Claimed: k.Claimed, Invalid: k.Invalid})
 	}
 	return out
 }

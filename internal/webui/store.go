@@ -58,6 +58,9 @@ type AccessKey struct {
 	Added   int64  `json:"added"`
 	Token   string `json:"token,omitempty"` // paint token obtained from this key
 	Claimed int64  `json:"claimed,omitempty"`
+	// Invalid marks a key the official server rejected with BAD_ACCESS_KEY, or
+	// that an admin marked by hand. Re-claims skip it until it is replaced.
+	Invalid bool `json:"invalid,omitempty"`
 }
 
 // Store keeps submitted tokens, access keys and their recent paint logs,
@@ -241,9 +244,30 @@ func (s *Store) MarkKeyClaimed(key, token string) {
 		}
 		s.keys[i].Token = token
 		s.keys[i].Claimed = time.Now().UnixMilli()
+		s.keys[i].Invalid = false
 		s.persistKeysLocked()
 		return
 	}
+}
+
+// SetKeyInvalid marks or clears the invalid flag of a stored access key. It
+// returns false when the key is unknown.
+func (s *Store) SetKeyInvalid(key string, invalid bool) bool {
+	key = strings.TrimSpace(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.keys {
+		if s.keys[i].Key != key {
+			continue
+		}
+		if s.keys[i].Invalid == invalid {
+			return true
+		}
+		s.keys[i].Invalid = invalid
+		s.persistKeysLocked()
+		return true
+	}
+	return false
 }
 
 // Add records a submitted token and persists the registry.

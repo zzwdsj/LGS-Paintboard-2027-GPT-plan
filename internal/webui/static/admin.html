@@ -150,10 +150,11 @@
         <h2>Access Key 管理</h2>
         <span class="tools">
           <button class="link-btn" id="keys-reclaim">重新申请 token</button>
+          <button class="link-btn danger" id="keys-purge-invalid">删除全部无效</button>
           <button class="link-btn" id="keys-refresh">刷新</button>
         </span>
       </div>
-      <p class="hint">Access Key 用于正式开始时重新申请 token。这里可以看到完整 Key 并单独删除。</p>
+      <p class="hint">Access Key 只有在正式阶段（access_mode 为 luogu）才会被官方服务器校验；测试阶段只能校验格式。状态为“无效”的 Key 会被自动重新申请跳过。</p>
       <div class="table-wrap">
         <table>
           <thead>

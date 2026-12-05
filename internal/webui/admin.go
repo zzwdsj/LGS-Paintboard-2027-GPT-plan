@@ -302,6 +302,14 @@ type actionPasswordRequest struct {
 
 func (a *actionPasswordRequest) adminPassword() string { return a.Password }
 
+type adminKeyRequest struct {
+	Password string `json:"password"`
+	Key      string `json:"key"`
+	Invalid  bool   `json:"invalid"`
+}
+
+func (a *adminKeyRequest) adminPassword() string { return a.Password }
+
 type adminPolicyRequest struct {
 	pb.Policy
 	Password string `json:"password"`
@@ -502,6 +510,61 @@ func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}
+}
+
+// handleAdminKeyVerify exchanges one stored access key with the official server
+// right now. The official server only checks keys in luogu mode, so this is
+// refused while the event is still in its test phase.
+func (s *Server) handleAdminKeyVerify(w http.ResponseWriter, r *http.Request) {
+	var req adminKeyRequest
+	if !s.decodeAction(w, r, &req, 4<<10) {
+		return
+	}
+	if req.Key == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少 key"})
+		return
+	}
+	if mode := s.accessMode(); mode != "luogu" {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "测试阶段官方服务器不校验 Access Key，请在正式阶段再校验"})
+		return
+	}
+	k, ok := s.store.FindKey(req.Key)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Access Key 不存在"})
+		return
+	}
+	res := s.verifyKey(k)
+	s.log.Printf("admin: verify key %s ok=%v", maskKey(req.Key), res.OK)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+// handleAdminKeyInvalid marks or unmarks a stored access key by hand.
+func (s *Server) handleAdminKeyInvalid(w http.ResponseWriter, r *http.Request) {
+	var req adminKeyRequest
+	if !s.decodeAction(w, r, &req, 4<<10) {
+		return
+	}
+	if req.Key == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少 key"})
+		return
+	}
+	if !s.store.SetKeyInvalid(req.Key, req.Invalid) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Access Key 不存在"})
+		return
+	}
+	s.log.Printf("admin: key %s marked invalid=%v", maskKey(req.Key), req.Invalid)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleAdminPurgeInvalidKeys deletes every access key marked invalid.
+func (s *Server) handleAdminPurgeInvalidKeys(w http.ResponseWriter, r *http.Request) {
+	var req actionPasswordRequest
+	if !s.decodeAction(w, r, &req, 4<<10) {
+		return
+	}
+	removed := s.store.DeleteInvalidKeys()
+	s.log.Printf("admin: purge invalid keys removed=%d", removed)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed, "keys": s.store.KeyCount()})
 }
 
 // handleAdminPolicy reads or updates the runtime policy.

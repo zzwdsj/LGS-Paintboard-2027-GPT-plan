@@ -100,6 +100,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/tokens/purge-invalid", s.adminGuard(s.handleAdminPurgeInvalid))
 	mux.HandleFunc("GET /admin/api/keys", s.adminGuard(s.handleAdminKeys))
 	mux.HandleFunc("DELETE /admin/api/keys", s.adminGuard(s.handleAdminKeys))
+	mux.HandleFunc("POST /admin/api/keys/verify", s.adminGuard(s.handleAdminKeyVerify))
+	mux.HandleFunc("POST /admin/api/keys/invalid", s.adminGuard(s.handleAdminKeyInvalid))
+	mux.HandleFunc("POST /admin/api/keys/purge-invalid", s.adminGuard(s.handleAdminPurgeInvalidKeys))
 	mux.HandleFunc("GET /admin/api/policy", s.adminGuard(s.handleAdminPolicy))
 	mux.HandleFunc("POST /admin/api/policy", s.adminGuard(s.handleAdminPolicy))
 	mux.HandleFunc("POST /admin/api/relocate", s.adminGuard(s.handleAdminRelocate))
@@ -287,11 +290,16 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		secret, err := setup.ClaimTokenWithKey(s.server, req.UID, key)
 		if err != nil {
 			s.log.Printf("webui: claim uid=%d failed: %v", req.UID, err)
+			msg := "Access Key 已保存，但申请 token 失败：" + err.Error()
+			if isBadAccessKey(err) {
+				s.store.SetKeyInvalid(key, true)
+				msg = "Access Key 无效：官方服务器拒绝（BAD_ACCESS_KEY），请重新申领"
+			}
 			out.submitResult = submitResult{
 				Masked:  setup.MaskToken(key),
 				OK:      true,
 				Status:  "stored",
-				Message: "Access Key 已保存，但申请 token 失败：" + err.Error(),
+				Message: msg,
 			}
 			results = append(results, out)
 			continue
@@ -315,6 +323,7 @@ type keyView struct {
 	Added    int64  `json:"added"`
 	Claimed  int64  `json:"claimed,omitempty"`
 	HasToken bool   `json:"has_token"`
+	Invalid  bool   `json:"invalid,omitempty"`
 }
 
 func maskKey(key string) string {
@@ -336,6 +345,7 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 			Added:    k.Added,
 			Claimed:  k.Claimed,
 			HasToken: k.Token != "",
+			Invalid:  k.Invalid,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"keys": out, "count": len(out)})
@@ -365,8 +375,38 @@ type reclaimResult struct {
 	Message string `json:"message"`
 }
 
+// isBadAccessKey reports whether the upstream rejected the access key itself
+// rather than failing for a network or server reason. Only the official
+// (luogu) mode checks keys, so this never fires during the test phase.
+func isBadAccessKey(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "BAD_ACCESS_KEY")
+}
+
+// verifyKey exchanges one stored access key and records the outcome. It serves
+// both the automatic re-claim and the admin's manual verification.
+func (s *Server) verifyKey(k AccessKey) reclaimResult {
+	res := reclaimResult{Masked: maskKey(k.Key), UID: MaskUID(k.UID)}
+	secret, err := setup.ClaimTokenWithKey(s.server, k.UID, k.Key)
+	if err != nil {
+		if isBadAccessKey(err) {
+			s.store.SetKeyInvalid(k.Key, true)
+			res.Message = "Access Key 无效：官方服务器拒绝（BAD_ACCESS_KEY），请重新申领"
+		} else {
+			res.Message = "申请失败：" + err.Error()
+		}
+		return res
+	}
+	rawTok := hex.EncodeToString(secret[:])
+	sub := s.addToken(secret, true)
+	s.store.MarkKeyClaimed(k.Key, rawTok)
+	res.OK = sub.OK
+	res.Message = sub.Message
+	return res
+}
+
 // reclaimKeys walks the stored access keys and exchanges the ones without a
-// paint token, adding every issued token to the drawing queue.
+// paint token, adding every issued token to the drawing queue. Keys already
+// marked invalid are skipped until the user submits a replacement.
 func (s *Server) reclaimKeys() ([]reclaimResult, error) {
 	if _, err := setup.FetchMeta(s.server); err != nil {
 		return nil, err
@@ -374,22 +414,10 @@ func (s *Server) reclaimKeys() ([]reclaimResult, error) {
 	keys := s.store.Keys()
 	out := make([]reclaimResult, 0, len(keys))
 	for _, k := range keys {
-		if k.Token != "" {
+		if k.Token != "" || k.Invalid {
 			continue
 		}
-		res := reclaimResult{Masked: maskKey(k.Key), UID: MaskUID(k.UID)}
-		secret, err := setup.ClaimTokenWithKey(s.server, k.UID, k.Key)
-		if err != nil {
-			res.Message = "申请失败：" + err.Error()
-			out = append(out, res)
-			continue
-		}
-		rawTok := hex.EncodeToString(secret[:])
-		sub := s.addToken(secret, true)
-		s.store.MarkKeyClaimed(k.Key, rawTok)
-		res.OK = sub.OK
-		res.Message = sub.Message
-		out = append(out, res)
+		out = append(out, s.verifyKey(k))
 	}
 	return out, nil
 }

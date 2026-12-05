@@ -303,12 +303,16 @@ async function loadKeys() {
   empty.classList.add("hidden");
   for (const k of keys) {
     const li = document.createElement("li");
-    const state = k.has_token ? "已换取 token" : (k.claimed ? "待重新申请" : "待申请");
-    const cls = k.has_token ? "ok" : (k.claimed ? "warn" : "");
+    let state = k.has_token ? "已换取 token" : (k.claimed ? "待重新申请" : "待申请");
+    let cls = k.has_token ? "ok" : (k.claimed ? "warn" : "");
+    if (k.invalid) {
+      state = "无效，请重新申领";
+      cls = "err";
+    }
     li.innerHTML =
       `<span class="mono">${escapeHTML(k.masked)}</span>` +
       `<span class="key-uid">UID ${escapeHTML(String(k.uid))}</span>` +
-      `<span class="pill ${cls}">${state}</span>` +
+      `<span class="pill ${cls}">${escapeHTML(state)}</span>` +
       `<span class="key-time mono">${fmtTime(k.added)}</span>`;
     ul.appendChild(li);
   }

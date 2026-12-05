@@ -311,6 +311,9 @@ func TestClaimWithAccessKey(t *testing.T) {
 	if store.KeyCount() != 2 {
 		t.Fatalf("access keys = %d, want 2", store.KeyCount())
 	}
+	if k, ok := store.FindKey(rejectedKey); !ok || !k.Invalid {
+		t.Fatalf("rejected key should be marked invalid: %+v", k)
+	}
 
 	// A key that is not 43 Base64 characters is rejected locally: it never
 	// reaches the upstream and is not stored. The valid one in the same batch
@@ -778,5 +781,143 @@ func TestAdminAuthAndPolicy(t *testing.T) {
 	}
 	if w := authed("GET", "/admin/api/overview", ""); w.Code != http.StatusUnauthorized {
 		t.Fatalf("overview after logout = %d", w.Code)
+	}
+}
+
+// TestAdminAccessKeyVerifyAndPurge covers manual verification, the test-phase
+// gate, manual invalid marking and deleting every invalid key.
+func TestAdminAccessKeyVerifyAndPurge(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	goodKey := strings.Repeat("A", 43)
+	badKey := strings.Repeat("B", 43)
+	issued := tokenHex(0x42)
+	newUpstream := func(mode string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/meta":
+				io.WriteString(w, `{"protocol":1,"board":{"width":8,"height":6},"issuance":{"access_mode":"`+mode+`"}}`)
+			case "/api/paint-token":
+				var req struct {
+					AccessKey string `json:"access_key"`
+				}
+				json.NewDecoder(r.Body).Decode(&req)
+				if req.AccessKey != goodKey {
+					w.WriteHeader(http.StatusForbidden)
+					io.WriteString(w, `{"error":"BAD_ACCESS_KEY"}`)
+					return
+				}
+				io.WriteString(w, `{"paint_token":"`+issued+`"}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+	newServer := func(base string) (*Server, *Store) {
+		t.Helper()
+		store, err := NewStore(t.TempDir(), 8, 6, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tgt := pb.BuildTarget(8, 6, func(x, y int) (uint32, bool) { return pb.RGBA(0, 0, 0), true })
+		bot := pb.New(pb.Config{Server: base, Target: tgt, Logger: logger})
+		srv, err := NewServer(store, bot, logger, base, "test-password")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv, store
+	}
+	login := func(h http.Handler) *http.Cookie {
+		t.Helper()
+		w := do(t, h, "POST", "/admin/api/login", `{"password":"test-password"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("login = %d", w.Code)
+		}
+		for _, c := range w.Result().Cookies() {
+			if c.Name == adminCookie {
+				return c
+			}
+		}
+		t.Fatal("login did not set the admin cookie")
+		return nil
+	}
+	authed := func(h http.Handler, cookie *http.Cookie, method, target, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, target, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec
+	}
+
+	officialUp := newUpstream("luogu")
+	defer officialUp.Close()
+	srv, store := newServer(officialUp.URL)
+	h := srv.Handler()
+	cookie := login(h)
+	store.AddKey(goodKey, 1)
+	store.AddKey(badKey, 2)
+
+	// A key the official server rejects becomes invalid.
+	w := authed(h, cookie, "POST", "/admin/api/keys/verify", `{"password":"test-password","key":"`+badKey+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("verify bad key = %d body=%s", w.Code, w.Body.String())
+	}
+	var verified struct {
+		Result struct {
+			OK      bool   `json:"ok"`
+			Message string `json:"message"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &verified); err != nil {
+		t.Fatal(err)
+	}
+	if verified.Result.OK || !strings.Contains(verified.Result.Message, "无效") {
+		t.Fatalf("bad key result = %+v", verified.Result)
+	}
+	if k, ok := store.FindKey(badKey); !ok || !k.Invalid {
+		t.Fatalf("bad key should be invalid after verify: %+v", k)
+	}
+
+	// A good key verifies and its token is recorded.
+	w = authed(h, cookie, "POST", "/admin/api/keys/verify", `{"password":"test-password","key":"`+goodKey+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("verify good key = %d body=%s", w.Code, w.Body.String())
+	}
+	json.Unmarshal(w.Body.Bytes(), &verified)
+	if !verified.Result.OK {
+		t.Fatalf("good key result = %+v", verified.Result)
+	}
+	if k, _ := store.FindKey(goodKey); k.Token == "" || k.Invalid {
+		t.Fatalf("good key should have a token and stay valid: %+v", k)
+	}
+
+	// While the event is in its test phase the official server ignores keys, so
+	// manual verification is refused instead of pretending to check them.
+	testUp := newUpstream("none")
+	defer testUp.Close()
+	srv2, store2 := newServer(testUp.URL)
+	h2 := srv2.Handler()
+	cookie2 := login(h2)
+	store2.AddKey(goodKey, 3)
+	w = authed(h2, cookie2, "POST", "/admin/api/keys/verify", `{"password":"test-password","key":"`+goodKey+`"}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("verify in test phase = %d body=%s", w.Code, w.Body.String())
+	}
+
+	// Administrative invalid marking followed by deleting everything invalid.
+	w = authed(h, cookie, "POST", "/admin/api/keys/invalid", `{"password":"test-password","key":"`+goodKey+`","invalid":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("mark invalid = %d body=%s", w.Code, w.Body.String())
+	}
+	w = authed(h, cookie, "POST", "/admin/api/keys/purge-invalid", `{"password":"test-password"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("purge invalid = %d body=%s", w.Code, w.Body.String())
+	}
+	var purged struct {
+		Removed int `json:"removed"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &purged)
+	if purged.Removed != 2 || store.KeyCount() != 0 {
+		t.Fatalf("purge removed=%d keys=%d, want 2 and 0", purged.Removed, store.KeyCount())
 	}
 }

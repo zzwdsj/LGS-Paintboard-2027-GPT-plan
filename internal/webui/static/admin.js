@@ -380,33 +380,87 @@ async function loadKeys() {
   $("#key-empty").classList.toggle("hidden", list.length > 0);
   for (const k of list) {
     const tr = document.createElement("tr");
-    const state = k.token ? "已换取 token" : "待申请";
-    const cls = k.token ? "ok" : "warn";
+    const state = k.invalid ? "无效" : (k.token ? "已换取 token" : "待申请");
+    const cls = k.invalid ? "err" : (k.token ? "ok" : "warn");
+    const key = escapeHTML(k.key);
     tr.innerHTML =
-      `<td class="mono">${escapeHTML(k.key)}</td>` +
+      `<td class="mono">${key}</td>` +
       `<td class="mono">${k.uid}</td>` +
       `<td><span class="pill ${cls}">${state}</span></td>` +
       `<td class="mono">${fmtTime(k.added)}</td>` +
-      `<td><button class="danger" data-key="${escapeHTML(k.key)}">删除</button></td>`;
+      `<td>` +
+      `<button data-action="verify" data-key="${key}">校验</button> ` +
+      `<button data-action="mark" data-key="${key}" data-invalid="${k.invalid ? 1 : 0}">${k.invalid ? "标记有效" : "标记无效"}</button> ` +
+      `<button class="danger" data-action="delete" data-key="${key}">删除</button>` +
+      `</td>`;
     body.appendChild(tr);
   }
-  body.querySelectorAll("button[data-key]").forEach((btn) => {
+  body.querySelectorAll("button[data-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const pass = await askPassword("删除 Access Key 后将无法再凭它申请 token，请输入管理员密码确认。");
-      if (pass === null) return;
-      try {
-        await api("/admin/api/keys?key=" + encodeURIComponent(btn.dataset.key), {
-          method: "DELETE",
-          body: JSON.stringify({ password: pass }),
-        });
-        loadKeys();
-        loadOverview();
-      } catch (e) { alert(e.message); }
+      const key = btn.dataset.key;
+      const action = btn.dataset.action;
+      if (action === "delete") {
+        const pass = await askPassword("删除 Access Key 后将无法再凭它申请 token，请输入管理员密码确认。");
+        if (pass === null) return;
+        try {
+          await api("/admin/api/keys?key=" + encodeURIComponent(key), {
+            method: "DELETE",
+            body: JSON.stringify({ password: pass }),
+          });
+          loadKeys();
+          loadOverview();
+        } catch (e) { alert(e.message); }
+        return;
+      }
+      if (action === "verify") {
+        const pass = await askPassword("校验会用该 Access Key 向官方服务器换取新 token，旧 token 可能失效；仅在正式阶段可用。请输入管理员密码确认。");
+        if (pass === null) return;
+        try {
+          const d = await api("/admin/api/keys/verify", {
+            method: "POST",
+            body: JSON.stringify({ password: pass, key }),
+          });
+          const r = d.result || {};
+          alert(r.ok ? "校验通过，已换取新 token" : (r.message || "校验失败"));
+          loadKeys();
+          loadTokens();
+          loadOverview();
+        } catch (e) { alert(e.message); }
+        return;
+      }
+      if (action === "mark") {
+        const invalid = btn.dataset.invalid !== "1";
+        const pass = await askPassword(invalid
+          ? "标记为无效后，自动重新申请会跳过该 Key；仍可手动校验恢复。请输入管理员密码确认。"
+          : "将该 Key 标记为有效？请输入管理员密码确认。");
+        if (pass === null) return;
+        try {
+          await api("/admin/api/keys/invalid", {
+            method: "POST",
+            body: JSON.stringify({ password: pass, key, invalid }),
+          });
+          loadKeys();
+        } catch (e) { alert(e.message); }
+      }
     });
   });
 }
 
 $("#keys-refresh").addEventListener("click", loadKeys);
+
+$("#keys-purge-invalid").addEventListener("click", async () => {
+  const pass = await askPassword("将删除所有标记为无效的 Access Key（已换到的 token 保留）。请输入管理员密码确认。");
+  if (pass === null) return;
+  try {
+    const d = await api("/admin/api/keys/purge-invalid", {
+      method: "POST",
+      body: JSON.stringify({ password: pass }),
+    });
+    alert(d.removed ? `已删除 ${d.removed} 个无效 Access Key` : "没有无效 Access Key");
+    loadKeys();
+    loadOverview();
+  } catch (e) { alert(e.message); }
+});
 
 $("#keys-reclaim").addEventListener("click", async () => {
   const btn = $("#keys-reclaim");
