@@ -555,6 +555,50 @@ func TestInitialPlacementSizesToTerrain(t *testing.T) {
 	}
 }
 
+func TestInitialPlacementResumesSavedSpot(t *testing.T) {
+	const w, h = 200, 200
+	white := RGBA(255, 255, 255)
+	tgt := BuildTarget(w, h, func(x, y int) (uint32, bool) {
+		return white, x < 10 && y < 10
+	})
+	tgt.SrcW, tgt.SrcH = 50, 50
+	colors := make([]uint32, w*h)
+	for i := range colors {
+		colors[i] = white
+	}
+	gotX, gotY := -1, -1
+	placedX, placedY := -1, -1
+	placed := 0
+	bot := New(Config{
+		Target: tgt, Scale: 1, MaxScale: 4,
+		MoveEvery: time.Hour, MoveStep: 20, MoveMargin: 8,
+		Resume: true, ResumeX: 120, ResumeY: 80,
+		Rebuild: func(scale float64, x, y, maxFootprint int) (*Target, error) {
+			gotX, gotY = x, y
+			next := *tgt
+			next.OffX, next.OffY = x, y
+			return &next, nil
+		},
+		OnPlacement: func(x, y int) {
+			placed++
+			placedX, placedY = x, y
+		},
+	})
+	bot.toks = []*Token{{}}
+	bot.eng = NewEngine(tgt, bot.board, bot.toks, &Rules{W: w, H: h, C0Us: 1000, KUs: 100})
+	bot.board.ApplySnapshot(&Snapshot{W: w, H: h, Version: 1, Colors: colors})
+	bot.maybeRelocate(true)
+	if gotX != 120 || gotY != 80 {
+		t.Fatalf("rebuilt at (%d,%d), want the saved (120,80)", gotX, gotY)
+	}
+	if bot.initialPos || bot.sizePending {
+		t.Fatalf("initialPos=%v sizePending=%v, want both false", bot.initialPos, bot.sizePending)
+	}
+	if placed != 1 || placedX != 120 || placedY != 80 {
+		t.Fatalf("OnPlacement called %d times at (%d,%d), want once at (120,80)", placed, placedX, placedY)
+	}
+}
+
 func TestMaybeResizeMovesBothWays(t *testing.T) {
 	const w, h = 1000, 600
 	// mkAt draws a square badge whose side follows the requested scale, so the

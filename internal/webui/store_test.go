@@ -226,6 +226,29 @@ func TestStoreLoadsLogsLazily(t *testing.T) {
 	}
 }
 
+func TestPlacementPersists(t *testing.T) {
+	dir := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	s, err := NewStore(dir, 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := s.LoadPlacement(); ok {
+		t.Fatal("a fresh store should not have a placement")
+	}
+	if err := s.SavePlacement(150, 411); err != nil {
+		t.Fatal(err)
+	}
+	again, err := NewStore(dir, 8, 6, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, y, ok := again.LoadPlacement()
+	if !ok || x != 150 || y != 411 {
+		t.Fatalf("placement = (%d,%d), ok=%v; want (150,411)", x, y, ok)
+	}
+}
+
 func TestPersistedTokensPreferAccessKey(t *testing.T) {
 	dir := t.TempDir()
 	logger := log.New(io.Discard, "", 0)

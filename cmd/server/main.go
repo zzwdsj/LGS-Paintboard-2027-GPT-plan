@@ -115,7 +115,22 @@ func run() error {
 		}
 		return 1
 	}
+	logger := log.New(os.Stderr, "", log.LstdFlags|log.Lmicroseconds)
+	store, err := webui.NewStore(*dataDir, w, h, logger)
+	if err != nil {
+		return err
+	}
+
 	setCaption(meta.Issuance.AccessMode)
+	// With automatic placement the picture resumes at the offset saved by the
+	// previous run, so restarts do not move the drawing. The process cannot read
+	// journald, so the offset lives in the data directory instead.
+	resume := false
+	if autoPlace {
+		if x, y, ok := store.LoadPlacement(); ok && x < w && y < h {
+			startX, startY, resume = x, y, true
+		}
+	}
 	tgt, err := setup.BuildTargetWithCaptionScale(w, h, *target, *rectRaw, *colorRaw, *bgRaw, *scale, startX, startY, *halo, captionNow(), captionScaleNow())
 	if err != nil {
 		return err
@@ -135,12 +150,6 @@ func run() error {
 		}
 	}
 
-	logger := log.New(os.Stderr, "", log.LstdFlags|log.Lmicroseconds)
-	store, err := webui.NewStore(*dataDir, w, h, logger)
-	if err != nil {
-		return err
-	}
-
 	cfg := pb.Config{
 		Server:    *server,
 		Tokens:    secrets,
@@ -151,9 +160,17 @@ func run() error {
 		Debug:     *debug,
 		Logger:    logger,
 		MaxTokens: *maxToks,
+		Resume:    resume,
+		ResumeX:   startX,
+		ResumeY:   startY,
 		OnBind:    store.OnBind,
 		OnPaint:   store.OnPaint,
 		OnStats:   store.SetStats,
+		OnPlacement: func(x, y int) {
+			if err := store.SavePlacement(x, y); err != nil {
+				logger.Printf("save placement: %v", err)
+			}
+		},
 	}
 	// Rebuilding is always available so the test-phase caption can be dropped
 	// when the official event starts and later resizes keep the same shape.

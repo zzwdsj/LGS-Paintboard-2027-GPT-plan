@@ -88,6 +88,14 @@ type Config struct {
 	MoveStep     int           // placement search grid step in pixels
 	MoveMargin   int           // placement margin from the board edge
 
+	// Resume makes the first placement reuse ResumeX/ResumeY instead of picking
+	// a new quiet spot. OnPlacement receives the top-left offset after every
+	// placement or move so the caller can persist it across restarts.
+	Resume      bool
+	ResumeX     int
+	ResumeY     int
+	OnPlacement func(x, y int)
+
 	// AutoSize enables the token ladder: the target is rebuilt whenever the
 	// active token count crosses a size step. Placement uses the measured
 	// repaint rate, not the token count.
@@ -798,8 +806,14 @@ func (b *Bot) maybeRelocate(initial bool) {
 		// they use the logo palette, which is otherwise treated as foreign.
 		opt.SelfX, opt.SelfY, opt.SelfW, opt.SelfH = x0, y0, iw, ih
 	}
-	key := BuildKeyWeights(b.tgt)
-	p := BestQuietPlacement(b.board, opt, key)
+	resumed := initial && b.cfg.Resume
+	var p Placement
+	if resumed {
+		p = Placement{X: b.cfg.ResumeX, Y: b.cfg.ResumeY}
+	} else {
+		key := BuildKeyWeights(b.tgt)
+		p = BestQuietPlacement(b.board, opt, key)
+	}
 	if !initial {
 		// Direct sonar evidence that our own pixels keep being overwritten.
 		_, bad, good := b.board.RegionScore(x0, y0, iw, ih)
@@ -851,9 +865,13 @@ func (b *Bot) maybeRelocate(initial bool) {
 		// The first placement uses the fixed size step for the token count.
 		tgt, scale, err = b.buildSizedLocked(len(b.toks), p.X, p.Y)
 	} else {
+		p.X, p.Y = b.clampOffsetLocked(p.X, p.Y, scale)
 		tgt, err = b.cfg.Rebuild(scale, p.X, p.Y, 0)
 	}
 	if err != nil {
+		if resumed {
+			b.cfg.Resume = false // fall back to the normal quietest spot
+		}
 		b.log.Printf("place: rebuild at (%d,%d) scale %.2f: %v", p.X, p.Y, scale, err)
 		return
 	}
@@ -864,8 +882,13 @@ func (b *Bot) maybeRelocate(initial bool) {
 	if initial {
 		curRisk := b.board.RepaintRisk(x0, y0, iw, ih)
 		nextRisk := b.board.RepaintRisk(p.X, p.Y, iw, ih)
-		b.log.Printf("placement: logo (%d,%d) -> (%d,%d), scale %.2f, repaint %.3f -> %.3f",
-			x0, y0, p.X, p.Y, scale, curRisk, nextRisk)
+		if resumed {
+			b.log.Printf("placement: resume at (%d,%d), scale %.2f, repaint %.3f -> %.3f",
+				p.X, p.Y, scale, curRisk, nextRisk)
+		} else {
+			b.log.Printf("placement: logo (%d,%d) -> (%d,%d), scale %.2f, repaint %.3f -> %.3f",
+				x0, y0, p.X, p.Y, scale, curRisk, nextRisk)
+		}
 		b.moveStreak = 0
 		b.sizePending = false
 	} else {
@@ -889,6 +912,9 @@ func (b *Bot) maybeRelocate(initial bool) {
 	b.board.ResetLive()
 	b.initialPos = false
 	b.badStreak = 0
+	if b.cfg.OnPlacement != nil {
+		b.cfg.OnPlacement(tgt.OffX, tgt.OffY)
+	}
 	cooldown := interval
 	for i := 0; i < b.moveStreak && i < 3; i++ {
 		cooldown *= 2
@@ -1180,6 +1206,9 @@ func (b *Bot) ForceRelocate() bool {
 	b.board.ResetLive()
 	b.initialPos = false
 	b.badStreak, b.moveStreak = 0, 0
+	if b.cfg.OnPlacement != nil {
+		b.cfg.OnPlacement(tgt.OffX, tgt.OffY)
+	}
 	interval := b.cfg.MoveEvery
 	if interval <= 0 {
 		interval = time.Minute

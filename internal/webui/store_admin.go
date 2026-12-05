@@ -230,3 +230,41 @@ func (s *Store) LoadPolicy() (pb.Policy, bool) {
 	}
 	return p, true
 }
+
+// placementState is the persisted picture offset.
+type placementState struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
+// SavePlacement persists the picture offset so a restart can resume drawing in
+// the same place instead of picking a new spot.
+func (s *Store) SavePlacement(x, y int) error {
+	b, err := json.Marshal(placementState{X: x, Y: y})
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(s.dir, "placement.json")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// LoadPlacement reads the persisted offset. A missing or malformed file
+// reports false and the caller picks a fresh spot.
+func (s *Store) LoadPlacement() (x, y int, ok bool) {
+	data, err := os.ReadFile(filepath.Join(s.dir, "placement.json"))
+	if err != nil {
+		return 0, 0, false
+	}
+	var p placementState
+	if err := json.Unmarshal(data, &p); err != nil {
+		return 0, 0, false
+	}
+	if p.X < 0 || p.Y < 0 {
+		return 0, 0, false
+	}
+	return p.X, p.Y, true
+}
