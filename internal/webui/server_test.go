@@ -208,10 +208,15 @@ func TestStatsEndpoint(t *testing.T) {
 	}
 	var resp struct {
 		Running bool `json:"running"`
+		HeapMB  int  `json:"heap_mb"`
+		SysMB   int  `json:"sys_mb"`
 	}
 	json.Unmarshal(w.Body.Bytes(), &resp)
 	if !resp.Running {
 		t.Fatal("stats should report running")
+	}
+	if resp.HeapMB <= 0 || resp.SysMB <= 0 {
+		t.Fatalf("stats should carry memory figures: %+v", resp)
 	}
 	// Static assets are served from the embedded FS.
 	if w := do(t, h, "GET", "/", ""); w.Code != http.StatusOK {

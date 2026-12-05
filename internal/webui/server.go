@@ -11,6 +11,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -595,7 +598,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	bound, total := s.bot.Bound()
 	poolAll, _ := s.bot.PoolSize()
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"running":       true,
 		"tokens":        total,
 		"all_tokens":    poolAll,
@@ -617,7 +620,31 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"scale":         st.Scale,
 		"access_mode":   s.cachedAccessMode(),
 		"board_url":     s.server,
-	})
+	}
+	for k, v := range runtimeMem() {
+		resp[k] = v
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// runtimeMem reports the Go heap and the process RSS so deployments can be
+// checked for memory regressions without shell access. RSS is Linux-only and
+// omitted elsewhere.
+func runtimeMem() map[string]any {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	out := map[string]any{
+		"heap_mb": int(ms.HeapAlloc >> 20),
+		"sys_mb":  int(ms.Sys >> 20),
+	}
+	if data, err := os.ReadFile("/proc/self/statm"); err == nil {
+		if f := strings.Fields(string(data)); len(f) > 1 {
+			if pages, err := strconv.ParseUint(f[1], 10, 64); err == nil {
+				out["rss_mb"] = int(pages * uint64(os.Getpagesize()) >> 20)
+			}
+		}
+	}
+	return out
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
